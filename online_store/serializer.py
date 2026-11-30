@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 from rest_framework import serializers
 
 from .models import (
@@ -73,6 +74,7 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
             'confirm_password',
             'role',
             'business_name',
+            'business_category',
             'gst_number',
             'phone_number',
             'shipping_address',
@@ -137,6 +139,7 @@ class UserDetailSerializer(serializers.ModelSerializer):
             'last_name',
             'role',
             'business_name',
+            'business_category',
             'gst_number',
             'phone_number',
             'shipping_address',
@@ -148,23 +151,39 @@ class UserDetailSerializer(serializers.ModelSerializer):
             'is_retailer',
             'credit_used',
             'available_credit',
+            'credit_balance',
+            'min_credit_balance',
         ]
         read_only_fields = [
             'id', 'username', 'role', 'credit_limit', 'is_wholesaler',
-            'is_retailer', 'credit_used', 'available_credit',
+            'is_retailer', 'credit_used', 'available_credit', 'credit_balance', 'min_credit_balance',
         ]
 
 
 class ServiceAreaSerializer(serializers.ModelSerializer):
+    transport_mode_display = serializers.CharField(source='get_transport_mode_display', read_only=True)
+
     class Meta:
         model = ServiceArea
-        fields = ['id', 'store', 'state', 'city', 'pin_code', 'estimated_days', 'delivery_fee', 'is_active']
-        read_only_fields = ['id', 'store']
+        fields = [
+            'id',
+            'store',
+            'state',
+            'city',
+            'pin_code',
+            'transport_mode',
+            'transport_mode_display',
+            'estimated_days',
+            'delivery_fee',
+            'is_active',
+        ]
+        read_only_fields = ['id', 'store', 'transport_mode_display']
 
 
 class StoreRegistrationSerializer(serializers.ModelSerializer):
     owner_username = serializers.CharField(source='owner.username', read_only=True)
     service_areas = ServiceAreaSerializer(many=True, read_only=True)
+    all_categories = serializers.ListField(read_only=True)
 
     class Meta:
         model = StoreDetails
@@ -172,6 +191,9 @@ class StoreRegistrationSerializer(serializers.ModelSerializer):
             'id',
             'store_id',
             'store_name',
+            'business_category',
+            'additional_categories',
+            'all_categories',
             'store_address',
             'city',
             'state',
@@ -182,7 +204,7 @@ class StoreRegistrationSerializer(serializers.ModelSerializer):
             'service_areas',
             'created_at',
         ]
-        read_only_fields = ['id', 'store_id', 'owner', 'owner_username', 'created_at']
+        read_only_fields = ['id', 'store_id', 'owner', 'owner_username', 'all_categories', 'created_at']
 
     def validate_pin_code(self, value):
         cleaned = str(value).strip()
@@ -203,9 +225,13 @@ class OrderItemSerializer(serializers.ModelSerializer):
 
 
 class ShipmentSerializer(serializers.ModelSerializer):
+    transport_mode_display = serializers.CharField(source='get_transport_mode_display', read_only=True)
+
     class Meta:
         model = Shipment
         fields = [
+            'transport_mode',
+            'transport_mode_display',
             'tracking_number',
             'transport_company',
             'driver_name',
@@ -219,6 +245,12 @@ class ShipmentSerializer(serializers.ModelSerializer):
             'delivery_notes',
             'updated_at',
         ]
+        read_only_fields = ['transport_mode_display', 'updated_at']
+
+    def validate_estimated_delivery_date(self, value):
+        if value is not None and value < timezone.localdate():
+            raise serializers.ValidationError('Estimated delivery date cannot be in the past.')
+        return value
 
 
 class OrderStatusLogSerializer(serializers.ModelSerializer):
@@ -286,6 +318,7 @@ class OrderCreateSerializer(serializers.Serializer):
     contact_phone = serializers.CharField(required=False, allow_blank=True)
     notes = serializers.CharField(required=False, allow_blank=True, default='')
     use_credit = serializers.BooleanField(required=False, default=False)
+    transport_mode = serializers.CharField(required=False, allow_blank=True, default='')
 
 
 class PaymentSerializer(serializers.ModelSerializer):

@@ -18,14 +18,19 @@
         <div class="stat-label">Verified Paid</div>
         <div class="stat-value" style="color: #15803d;">&#8377;{{ total_paid }}</div>
     </div>
-    <div class="card stat-card">
+    <div class="card stat-card {% if total_due > 0 %}stat-card-debt{% endif %}">
         <div class="stat-label">Outstanding Balance</div>
-        <div class="stat-value" style="color: #dc2626;">&#8377;{{ total_due }}</div>
+        <div class="stat-value {% if total_due > 0 %}balance-negative{% else %}balance-settled{% endif %}">
+            {% if total_due > 0 %}-&#8377;{{ total_due }}{% else %}&#8377;0.00{% endif %}
+        </div>
+        <span class="subtitle">{% if total_due > 0 %}Total owed to wholesalers{% else %}No dues pending{% endif %}</span>
     </div>
-    <div class="card stat-card">
-        <div class="stat-label">Available Credit</div>
-        <div class="stat-value" style="color: #0f766e;">&#8377;{{ user.available_credit }}</div>
-        <span class="subtitle">Used: &#8377;{{ user.credit_used }} / &#8377;{{ user.credit_limit }}</span>
+    <div class="card stat-card {% if user.credit_used > 0 %}stat-card-debt{% endif %}">
+        <div class="stat-label">Credit Ledger Balance</div>
+        <div class="stat-value {% if user.credit_used > 0 %}balance-negative{% else %}balance-settled{% endif %}">
+            {% if user.credit_used > 0 %}-&#8377;{{ user.credit_used }}{% else %}&#8377;0.00{% endif %}
+        </div>
+        <span class="subtitle">Allowed down to -&#8377;{{ user.credit_limit }} | Room: &#8377;{{ user.available_credit }}</span>
     </div>
 </div>
 
@@ -52,9 +57,15 @@
                     <td>{{ o.payment_due_date|default:"-" }}</td>
                     <td>&#8377;{{ o.grand_total }}</td>
                     <td>&#8377;{{ o.amount_paid }}</td>
-                    <td><strong>&#8377;{{ o.balance_due }}</strong></td>
                     <td>
-                        {% if o.has_unsettled_credit %}
+                        {% if o.has_unsettled_balance %}
+                            <span class="balance-negative">-&#8377;{{ o.balance_due }}</span>
+                        {% else %}
+                            <span class="balance-settled">&#8377;0.00</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if o.has_unsettled_credit or o.status == 'COMPLETED' and o.has_unsettled_balance %}
                             <a class="btn btn-primary btn-sm" href="{% url 'retailer_order_detail' o.order_id %}">Settle Ledger</a>
                         {% elif o.status == 'COMPLETED' or o.status == 'CANCELLED' %}
                             <a class="btn btn-secondary btn-sm" href="{% url 'retailer_order_detail' o.order_id %}">View</a>

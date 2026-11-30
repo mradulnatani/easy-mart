@@ -21,6 +21,19 @@
                 <input id="business_name" type="text" name="business_name" value="{{ form_data.business_name|default:'' }}" placeholder="e.g., Sharma Traders">
             </div>
             <div class="form-group">
+                <label for="business_category">Business / Trade Category</label>
+                <select id="business_category" name="business_category" onchange="var c=document.getElementById('custom_cat_wrap'); if(c){c.style.display=this.value==='__custom__'?'block':'none';}">
+                    <option value="">Select Category (e.g., Plastics, Groceries, Hardware...)</option>
+                    {% for cat in trade_categories %}
+                        <option value="{{ cat }}" {% if form_data.business_category == cat %}selected{% endif %}>{{ cat }}</option>
+                    {% endfor %}
+                    <option value="__custom__" {% if form_data.business_category == '__custom__' %}selected{% endif %}>+ Other / Add New Category...</option>
+                </select>
+                <div id="custom_cat_wrap" style="margin-top: 0.45rem; display: {% if form_data.business_category == '__custom__' %}block{% else %}none{% endif %};">
+                    <input type="text" name="custom_business_category" value="{{ form_data.custom_business_category|default:'' }}" placeholder="Enter custom trade category (e.g., Bakery Supplies)">
+                </div>
+            </div>
+            <div class="form-group">
                 <label for="username">Username *</label>
                 <input id="username" type="text" name="username" value="{{ form_data.username|default:'' }}" required>
             </div>

@@ -4,54 +4,112 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <meta name="theme-color" content="#0f172a">
+    <meta name="theme-color" content="#00629b" id="themeColorMeta">
     <title>{% block title %}Easy-Mart B2B Wholesale{% endblock %}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script>
+    (function () {
+        try {
+            var mode = localStorage.getItem('easymart_theme_mode') || 'auto';
+            var h = new Date().getHours();
+            var resolved = mode === 'auto' ? ((h >= 18 || h < 6) ? 'dark' : 'light') : (mode === 'dark' ? 'dark' : 'light');
+            document.documentElement.setAttribute('data-theme', resolved);
+            document.documentElement.setAttribute('data-theme-mode', mode);
+            var meta = document.getElementById('themeColorMeta');
+            if (meta) meta.setAttribute('content', resolved === 'dark' ? '#020617' : '#00629b');
+            var lang = localStorage.getItem('easymart_lang') === 'hi' ? 'hi' : 'en';
+            document.documentElement.setAttribute('lang', lang);
+            document.documentElement.setAttribute('data-lang', lang);
+        } catch (e) {}
+    })();
+    </script>
     <link rel="stylesheet" href="{% static 'css/app.css' %}">
+    <script src="{% static 'js/i18n.js' %}" defer></script>
 </head>
-<body>
+<body class="{% if user.is_authenticated %}has-mobile-nav{% endif %}">
 <nav class="navbar">
     <div class="navbar-inner">
         <div class="navbar-top">
             <a class="brand" href="{% url 'home' %}">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <rect x="2" y="3" width="20" height="18" rx="4" fill="#2563eb"/>
-                    <path d="M7 9h10M7 13h7M7 17h4" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
-                </svg>
-                Easy<span>Mart</span>
+                <span class="brand-mark" aria-hidden="true">EM</span>
+                <span class="brand-text">Easy<span>Mart</span></span>
             </a>
-            <button type="button" class="nav-toggle" aria-label="Toggle Menu" onclick="document.getElementById('mainNavLinks').classList.toggle('open')">
-                &#9776; Menu{% if user.is_authenticated and nav_badges.dashboard %}<span class="nav-badge">{{ nav_badges.dashboard }}</span>{% endif %}
+            <button type="button" id="mobileMenuBtn" class="nav-toggle" aria-controls="mainNavLinks" aria-expanded="false" aria-label="Toggle Menu">
+                <svg id="menuIconOpen" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>
+                </svg>
+                <svg id="menuIconClose" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
+                </svg>
+                {% if user.is_authenticated and nav_badges.dashboard %}<span class="nav-badge">{{ nav_badges.dashboard }}</span>{% endif %}
             </button>
         </div>
+
         <div id="mainNavLinks" class="nav-links">
             {% if user.is_authenticated %}
                 {% if user.is_wholesaler %}
                     <a href="{% url 'wholesaler_dashboard' %}" class="{% if request.resolver_match.url_name == 'wholesaler_dashboard' %}active{% endif %}">Dashboard{% if nav_badges.dashboard %}<span class="nav-badge">{{ nav_badges.dashboard }}</span>{% endif %}</a>
                     <a href="{% url 'wholesaler_stores' %}" class="{% if request.resolver_match.url_name == 'wholesaler_stores' %}active{% endif %}">Stores &amp; QR{% if nav_badges.stores %}<span class="nav-badge">{{ nav_badges.stores }}</span>{% endif %}</a>
                     <a href="{% url 'wholesaler_inventory' %}" class="{% if request.resolver_match.url_name == 'wholesaler_inventory' %}active{% endif %}">Inventory{% if nav_badges.inventory %}<span class="nav-badge">{{ nav_badges.inventory }}</span>{% endif %}</a>
-                    <a href="{% url 'wholesaler_audit_log' %}" class="{% if request.resolver_match.url_name == 'wholesaler_audit_log' %}active{% endif %}">Stock Audit{% if nav_badges.audit %}<span class="nav-badge">{{ nav_badges.audit }}</span>{% endif %}</a>
+                    <a href="{% url 'wholesaler_audit_log' %}" class="{% if request.resolver_match.url_name == 'wholesaler_audit_log' %}active{% endif %}">Audit{% if nav_badges.audit %}<span class="nav-badge">{{ nav_badges.audit }}</span>{% endif %}</a>
                     <a href="{% url 'wholesaler_orders' %}" class="{% if request.resolver_match.url_name == 'wholesaler_orders' %}active{% endif %}">Orders{% if nav_badges.orders %}<span class="nav-badge">{{ nav_badges.orders }}</span>{% endif %}</a>
-                    <a href="{% url 'wholesaler_payments' %}" class="{% if request.resolver_match.url_name == 'wholesaler_payments' %}active{% endif %}">Payments &amp; Dues{% if nav_badges.payments %}<span class="nav-badge">{{ nav_badges.payments }}</span>{% endif %}</a>
+                    <a href="{% url 'wholesaler_payments' %}" class="{% if request.resolver_match.url_name == 'wholesaler_payments' %}active{% endif %}">Ledger{% if nav_badges.payments %}<span class="nav-badge">{{ nav_badges.payments }}</span>{% endif %}</a>
                     <a href="{% url 'notifications_page' %}" class="{% if request.resolver_match.url_name == 'notifications_page' %}active{% endif %}">Alerts{% if nav_badges.alerts %}<span class="nav-badge">{{ nav_badges.alerts }}</span>{% endif %}</a>
-                    <span class="badge-role">Wholesaler: {{ user.display_name }}</span>
                 {% else %}
                     <a href="{% url 'retailer_dashboard' %}" class="{% if request.resolver_match.url_name == 'retailer_dashboard' %}active{% endif %}">Dashboard{% if nav_badges.dashboard %}<span class="nav-badge">{{ nav_badges.dashboard }}</span>{% endif %}</a>
-                    <a href="{% url 'retailer_shops' %}" class="{% if request.resolver_match.url_name == 'retailer_shops' %}active{% endif %}">Wholesale Shops{% if nav_badges.shops %}<span class="nav-badge">{{ nav_badges.shops }}</span>{% endif %}</a>
+                    <a href="{% url 'retailer_shops' %}" class="{% if request.resolver_match.url_name == 'retailer_shops' %}active{% endif %}">Shops{% if nav_badges.shops %}<span class="nav-badge">{{ nav_badges.shops }}</span>{% endif %}</a>
                     <a href="{% url 'retailer_catalog' %}" class="{% if request.resolver_match.url_name == 'retailer_catalog' %}active{% endif %}">Catalog{% if nav_badges.catalog %}<span class="nav-badge">{{ nav_badges.catalog }}</span>{% endif %}</a>
-                    <a href="{% url 'retailer_cart' %}" class="{% if request.resolver_match.url_name == 'retailer_cart' %}active{% endif %}">Cart{% if nav_badges.cart %}<span class="nav-badge">{{ nav_badges.cart }}</span>{% endif %}</a>
-                    <a href="{% url 'retailer_orders' %}" class="{% if request.resolver_match.url_name == 'retailer_orders' %}active{% endif %}">My Orders{% if nav_badges.orders %}<span class="nav-badge">{{ nav_badges.orders }}</span>{% endif %}</a>
-                    <a href="{% url 'retailer_payments' %}" class="{% if request.resolver_match.url_name == 'retailer_payments' %}active{% endif %}">Payments &amp; Dues{% if nav_badges.payments %}<span class="nav-badge">{{ nav_badges.payments }}</span>{% endif %}</a>
+                    <a href="{% url 'retailer_orders' %}" class="{% if request.resolver_match.url_name == 'retailer_orders' %}active{% endif %}">Orders{% if nav_badges.orders %}<span class="nav-badge">{{ nav_badges.orders }}</span>{% endif %}</a>
+                    <a href="{% url 'retailer_payments' %}" class="{% if request.resolver_match.url_name == 'retailer_payments' %}active{% endif %}">Payments{% if nav_badges.payments %}<span class="nav-badge">{{ nav_badges.payments }}</span>{% endif %}</a>
                     <a href="{% url 'notifications_page' %}" class="{% if request.resolver_match.url_name == 'notifications_page' %}active{% endif %}">Alerts{% if nav_badges.alerts %}<span class="nav-badge">{{ nav_badges.alerts }}</span>{% endif %}</a>
-                    <span class="badge-role">Retailer: {{ user.display_name }}</span>
                 {% endif %}
-                <a href="{% url 'profile_page' %}" class="{% if request.resolver_match.url_name == 'profile_page' %}active{% endif %}">Profile{% if nav_badges.profile %}<span class="nav-badge">{{ nav_badges.profile }}</span>{% endif %}</a>
-                <a href="{% url 'logout_page' %}">Logout</a>
             {% else %}
-                <a href="{% url 'home' %}#features">Features</a>
-                <a href="{% url 'home' %}#how-it-works">How It Works</a>
-                <a href="{% url 'home' %}#shops">Wholesale Shops</a>
+                <a href="{% url 'home' %}#features">Capabilities</a>
+                <a href="{% url 'home' %}#overview">Overview</a>
+                <a href="{% url 'home' %}#how-it-works">Portals</a>
+                <a href="{% url 'home' %}#shops">Directory</a>
                 <a href="{% url 'login_page' %}" class="{% if request.resolver_match.url_name == 'login_page' %}active{% endif %}">Sign In</a>
-                <a href="{% url 'register_page' %}" class="nav-cta {% if request.resolver_match.url_name == 'register_page' %}active{% endif %}">Create Free Account</a>
+            {% endif %}
+        </div>
+
+        <div class="nav-actions">
+            {% if not user.is_authenticated %}
+                <a href="{% url 'register_page' %}" class="nav-cta-btn {% if request.resolver_match.url_name == 'register_page' %}active{% endif %}">Create Free Account</a>
+            {% endif %}
+            {% if user.is_authenticated and user.is_retailer %}
+                <a href="{% url 'retailer_cart' %}" class="nav-cart-btn {% if request.resolver_match.url_name == 'retailer_cart' %}active{% endif %}" title="Wholesale Cart" aria-label="Wholesale Cart">
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
+                        <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>
+                    </svg>
+                    {% if nav_badges.cart %}<span class="nav-badge">{{ nav_badges.cart }}</span>{% endif %}
+                </a>
+            {% endif %}
+            <button type="button" id="langToggleBtn" class="lang-toggle-btn" data-hi-url="{% static 'i18n/hi.json' %}" data-i18n-skip="true" title="Switch language between English and Hindi" aria-label="Toggle language (English / Hindi)">EN | हिं</button>
+            <button type="button" id="themeToggleBtn" class="theme-toggle-btn" title="Auto theme uses device local time (Dark 6 PM–6 AM). Click to switch Auto / Dark / Light." aria-label="Toggle color theme">Theme: Auto</button>
+            {% if user.is_authenticated %}
+                <details class="nav-profile-menu" id="navProfileMenu">
+                    <summary class="nav-profile-trigger" aria-label="Account profile menu">
+                        <span class="avatar-circle">
+                            <img src="{{ user.avatar_url }}" alt="{{ user.display_name }}" onload="this.nextElementSibling.style.display='none';" onerror="this.style.display='none';">
+                            <span class="avatar-fallback">{{ user.initial_letter }}</span>
+                        </span>
+                        <span class="nav-profile-name">{{ user.display_name|truncatechars:18 }}</span>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                        {% if nav_badges.profile %}<span class="nav-badge">{{ nav_badges.profile }}</span>{% endif %}
+                    </summary>
+                    <div class="nav-profile-dropdown">
+                        <div class="nav-profile-header">
+                            <strong>{{ user.display_name }}</strong>
+                            <span class="pill pill-blue">{{ user.get_role_display }}</span>
+                        </div>
+                        <a href="{% url 'profile_page' %}" class="{% if request.resolver_match.url_name == 'profile_page' %}active{% endif %}">Profile &amp; Business Details</a>
+                        <a href="{% url 'notifications_page' %}">Alerts &amp; Notifications{% if nav_badges.alerts %} ({{ nav_badges.alerts }}){% endif %}</a>
+                        <a href="{% url 'logout_page' %}" class="nav-logout-link">Logout</a>
+                    </div>
+                </details>
             {% endif %}
         </div>
     </div>
@@ -69,20 +127,24 @@
     {% block content %}{% endblock %}
 </main>
 
+{% block full_width_bottom %}{% endblock %}
+
 <footer class="site-footer">
     <div class="site-footer-grid">
         <div class="footer-brand-col">
-            <div class="footer-logo">Easy<span>Mart</span> B2B</div>
+            <div class="footer-logo">
+                <span class="footer-logo-mark" aria-hidden="true">EM</span>
+                <span>EasyMart B2B</span>
+            </div>
             <p class="footer-desc">
-                Digital wholesale ordering, multi-city delivery tracking, inventory synchronization,
-                and ₹10,000 instant credit management for wholesalers and retailers.
+                Minimalist wholesale commerce platform connecting multi-category suppliers and retail buyers across cities with live stock, multi-mode logistics, and credit ledger tracking.
             </p>
         </div>
         <div class="footer-col">
             <h4>Platform</h4>
             <ul>
-                <li><a href="{% url 'home' %}#features">Platform Features</a></li>
-                <li><a href="{% url 'home' %}#how-it-works">How It Works</a></li>
+                <li><a href="{% url 'home' %}#features">Capabilities</a></li>
+                <li><a href="{% url 'home' %}#overview">Overview</a></li>
                 <li><a href="{% url 'home' %}#shops">Wholesale Directory</a></li>
             </ul>
         </div>
@@ -91,8 +153,8 @@
             <ul>
                 <li><a href="{% url 'register_page' %}?role=WHOLESALER">Register Wholesale Shop</a></li>
                 {% if user.is_authenticated and user.is_wholesaler %}
-                    <li><a href="{% url 'wholesaler_inventory' %}">Bulk Excel/CSV Upload</a></li>
-                    <li><a href="{% url 'wholesaler_stores' %}">Download Shop QR</a></li>
+                    <li><a href="{% url 'wholesaler_inventory' %}">Excel / CSV Stock Sync</a></li>
+                    <li><a href="{% url 'wholesaler_stores' %}">Stores &amp; QR Codes</a></li>
                 {% else %}
                     <li><a href="{% url 'login_page' %}">Wholesaler Sign In</a></li>
                 {% endif %}
@@ -112,10 +174,16 @@
         </div>
     </div>
     <div class="site-footer-bottom">
-        <span>&copy; 2026 Easy-Mart B2B Commerce. Built for multi-city wholesale distribution.</span>
-        <span>Secured with JWT Authentication</span>
+        <span>&copy; 2026 Easy-Mart B2B Commerce. Multi-category wholesale &amp; retail network.</span>
+        <span>Secured with JWT &amp; Role-Isolated Access</span>
     </div>
 </footer>
+
+<button type="button" id="backToTopBtn" class="back-to-top" aria-label="Back to top" title="Back to top">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M5 10l7-7m0 0l7 7m-7-7v18"/>
+    </svg>
+</button>
 
 {% if user.is_authenticated %}
 <div class="mobile-bottom-nav">
@@ -123,16 +191,197 @@
         <a href="{% url 'wholesaler_dashboard' %}" class="{% if request.resolver_match.url_name == 'wholesaler_dashboard' %}active{% endif %}">Home{% if nav_badges.dashboard %} <span class="nav-badge">{{ nav_badges.dashboard }}</span>{% endif %}</a>
         <a href="{% url 'wholesaler_inventory' %}" class="{% if request.resolver_match.url_name == 'wholesaler_inventory' %}active{% endif %}">Stock{% if nav_badges.inventory %} <span class="nav-badge">{{ nav_badges.inventory }}</span>{% endif %}</a>
         <a href="{% url 'wholesaler_orders' %}" class="{% if request.resolver_match.url_name == 'wholesaler_orders' %}active{% endif %}">Orders{% if nav_badges.orders %} <span class="nav-badge">{{ nav_badges.orders }}</span>{% endif %}</a>
-        <a href="{% url 'wholesaler_payments' %}" class="{% if request.resolver_match.url_name == 'wholesaler_payments' %}active{% endif %}">Dues{% if nav_badges.payments %} <span class="nav-badge">{{ nav_badges.payments }}</span>{% endif %}</a>
+        <a href="{% url 'wholesaler_payments' %}" class="{% if request.resolver_match.url_name == 'wholesaler_payments' %}active{% endif %}">Ledger{% if nav_badges.payments %} <span class="nav-badge">{{ nav_badges.payments }}</span>{% endif %}</a>
         <a href="{% url 'notifications_page' %}" class="{% if request.resolver_match.url_name == 'notifications_page' %}active{% endif %}">Alerts{% if nav_badges.alerts %} <span class="nav-badge">{{ nav_badges.alerts }}</span>{% endif %}</a>
     {% else %}
         <a href="{% url 'retailer_dashboard' %}" class="{% if request.resolver_match.url_name == 'retailer_dashboard' %}active{% endif %}">Home{% if nav_badges.dashboard %} <span class="nav-badge">{{ nav_badges.dashboard }}</span>{% endif %}</a>
         <a href="{% url 'retailer_shops' %}" class="{% if request.resolver_match.url_name == 'retailer_shops' %}active{% endif %}">Shops{% if nav_badges.shops %} <span class="nav-badge">{{ nav_badges.shops }}</span>{% endif %}</a>
-        <a href="{% url 'retailer_cart' %}" class="{% if request.resolver_match.url_name == 'retailer_cart' %}active{% endif %}">Cart{% if nav_badges.cart %} <span class="nav-badge">{{ nav_badges.cart }}</span>{% endif %}</a>
+        <a href="{% url 'retailer_cart' %}" class="{% if request.resolver_match.url_name == 'retailer_cart' %}active{% endif %}" aria-label="Cart">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="vertical-align: -2px;" aria-hidden="true"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg>
+            Cart{% if nav_badges.cart %} <span class="nav-badge">{{ nav_badges.cart }}</span>{% endif %}
+        </a>
         <a href="{% url 'retailer_orders' %}" class="{% if request.resolver_match.url_name == 'retailer_orders' %}active{% endif %}">Orders{% if nav_badges.orders %} <span class="nav-badge">{{ nav_badges.orders }}</span>{% endif %}</a>
         <a href="{% url 'notifications_page' %}" class="{% if request.resolver_match.url_name == 'notifications_page' %}active{% endif %}">Alerts{% if nav_badges.alerts %} <span class="nav-badge">{{ nav_badges.alerts }}</span>{% endif %}</a>
     {% endif %}
 </div>
 {% endif %}
+
+<script>
+(function () {
+    var MODE_KEY = 'easymart_theme_mode';
+    var btn = document.getElementById('themeToggleBtn');
+    var meta = document.getElementById('themeColorMeta');
+
+    function resolveTheme(mode) {
+        if (mode === 'dark' || mode === 'light') return mode;
+        var hour = new Date().getHours();
+        return (hour >= 18 || hour < 6) ? 'dark' : 'light';
+    }
+
+    function applyTheme(mode) {
+        var resolved = resolveTheme(mode);
+        document.documentElement.setAttribute('data-theme', resolved);
+        document.documentElement.setAttribute('data-theme-mode', mode);
+        if (meta) meta.setAttribute('content', resolved === 'dark' ? '#020617' : '#00629b');
+        if (btn) {
+            var label = mode === 'auto'
+                ? 'Auto (' + (resolved === 'dark' ? 'Night' : 'Day') + ')'
+                : (mode === 'dark' ? 'Dark' : 'Light');
+            btn.textContent = label;
+        }
+        if (window.EasyMartI18n) {
+            window.EasyMartI18n.refresh();
+        }
+    }
+
+    var currentMode = 'auto';
+    try { currentMode = localStorage.getItem(MODE_KEY) || 'auto'; } catch (e) {}
+    applyTheme(currentMode);
+
+    if (btn) {
+        btn.addEventListener('click', function () {
+            var order = ['auto', 'dark', 'light'];
+            var nextMode = order[(order.indexOf(currentMode) + 1) % order.length];
+            currentMode = nextMode;
+            try { localStorage.setItem(MODE_KEY, nextMode); } catch (e) {}
+            applyTheme(nextMode);
+        });
+    }
+
+    setInterval(function () {
+        if (currentMode === 'auto') applyTheme('auto');
+    }, 60000);
+
+    var menuBtn = document.getElementById('mobileMenuBtn');
+    var navLinks = document.getElementById('mainNavLinks');
+    var iconOpen = document.getElementById('menuIconOpen');
+    var iconClose = document.getElementById('menuIconClose');
+    if (menuBtn && navLinks) {
+        menuBtn.addEventListener('click', function () {
+            var isOpen = navLinks.classList.toggle('open');
+            menuBtn.setAttribute('aria-expanded', String(isOpen));
+            if (iconOpen && iconClose) {
+                iconOpen.style.display = isOpen ? 'none' : 'block';
+                iconClose.style.display = isOpen ? 'block' : 'none';
+            }
+        });
+    }
+
+    var profileMenu = document.getElementById('navProfileMenu');
+    if (profileMenu) {
+        document.addEventListener('click', function (e) {
+            if (profileMenu.open && !profileMenu.contains(e.target)) {
+                profileMenu.open = false;
+            }
+        });
+    }
+
+    var topBtn = document.getElementById('backToTopBtn');
+    if (topBtn) {
+        window.addEventListener('scroll', function () {
+            if (window.scrollY > 260) {
+                topBtn.classList.add('visible');
+            } else {
+                topBtn.classList.remove('visible');
+            }
+        }, { passive: true });
+        topBtn.addEventListener('click', function () {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+    }
+})();
+
+(function () {
+    var FOCUS_KEY = 'easymart_filter_focus:' + window.location.pathname;
+    var forms = document.querySelectorAll('form[data-auto-filter]');
+    if (!forms.length) return;
+
+    try {
+        var saved = JSON.parse(sessionStorage.getItem(FOCUS_KEY) || 'null');
+        if (saved && saved.name) {
+            sessionStorage.removeItem(FOCUS_KEY);
+            var target = document.querySelector('form[data-auto-filter] [name="' + saved.name + '"]');
+            if (target && typeof target.focus === 'function') {
+                target.focus({ preventScroll: true });
+                if (typeof target.setSelectionRange === 'function' && saved.start != null) {
+                    var len = (target.value || '').length;
+                    target.setSelectionRange(Math.min(saved.start, len), Math.min(saved.end, len));
+                }
+            }
+        }
+    } catch (e) {}
+
+    forms.forEach(function (form) {
+        var timer = null;
+
+        function submitForm(activeEl) {
+            if (activeEl && activeEl.name) {
+                try {
+                    sessionStorage.setItem(FOCUS_KEY, JSON.stringify({
+                        name: activeEl.name,
+                        start: activeEl.selectionStart,
+                        end: activeEl.selectionEnd
+                    }));
+                } catch (e) {}
+            }
+            Array.prototype.forEach.call(form.elements, function (el) {
+                if (!el.name || el.type === 'submit' || el.type === 'button') return;
+                if (el.type === 'checkbox') return;
+                if (String(el.value || '').trim() === '') {
+                    el.dataset.origName = el.name;
+                    el.removeAttribute('name');
+                }
+            });
+            form.submit();
+        }
+
+        form.addEventListener('change', function (e) {
+            var el = e.target;
+            if (!el || !el.name) return;
+            if (el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date') {
+                clearTimeout(timer);
+                submitForm(el);
+            }
+        });
+
+        form.addEventListener('input', function (e) {
+            var el = e.target;
+            if (!el || !el.name) return;
+            if (el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'search' || el.type === 'number')) {
+                clearTimeout(timer);
+                timer = setTimeout(function () { submitForm(el); }, 380);
+            }
+        });
+
+        form.addEventListener('search', function (e) {
+            clearTimeout(timer);
+            submitForm(e.target);
+        });
+
+        form.addEventListener('submit', function () {
+            clearTimeout(timer);
+            Array.prototype.forEach.call(form.elements, function (el) {
+                if (el.name && el.type !== 'checkbox' && String(el.value || '').trim() === '') {
+                    el.removeAttribute('name');
+                }
+            });
+        });
+
+        form.querySelectorAll('.queue-chip[data-queue]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var hidden = form.querySelector('input[name="queue"]');
+                if (!hidden) {
+                    hidden = document.createElement('input');
+                    hidden.type = 'hidden';
+                    hidden.name = 'queue';
+                    form.appendChild(hidden);
+                }
+                hidden.value = btn.getAttribute('data-queue') || '';
+                submitForm(null);
+            });
+        });
+    });
+})();
+</script>
 </body>
 </html>

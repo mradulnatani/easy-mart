@@ -3,67 +3,141 @@
 
 {% block content %}
 <div class="page-header">
-    <div>
-        <h1>Wholesale Order Cart</h1>
-        <p class="subtitle">Items from multiple wholesalers automatically split into separate trackable orders.</p>
+    <div style="display: flex; align-items: center; gap: 0.75rem;">
+        <div class="icon-badge blue" style="margin-bottom: 0;">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
+                <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>
+            </svg>
+        </div>
+        <div>
+            <h1 style="margin: 0;">Wholesale Order Cart</h1>
+            <p class="subtitle">
+                {% if items %}
+                    {{ cart_summary.line_count }} SKU(s) &middot; {{ cart_summary.items_count }} total unit(s) across {{ cart_summary.store_count }} wholesaler(s)
+                {% else %}
+                    Review items, GST, and delivery estimates before placing your wholesale order.
+                {% endif %}
+            </p>
+        </div>
     </div>
-    <a class="btn btn-secondary btn-sm" href="{% url 'retailer_catalog' %}">Continue Shopping</a>
+    <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <a class="btn btn-secondary btn-sm" href="{% url 'retailer_catalog' %}">Continue Shopping</a>
+        {% if items %}
+        <form method="post" style="display: inline;">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="clear_cart">
+            <button type="submit" class="btn btn-danger btn-sm">Clear Cart</button>
+        </form>
+        {% endif %}
+    </div>
 </div>
 
 {% if items %}
-<div class="grid grid-2">
-    <div class="card">
-        <h2>Cart Items</h2>
-        <div class="table-wrap">
-            <table>
-                <thead>
-                    <tr>
-                        <th>Product</th>
-                        <th>Shop</th>
-                        <th>Qty</th>
-                        <th>Subtotal</th>
-                        <th></th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for item in items %}
-                    <tr>
-                        <td>
-                            <strong>{{ item.product.product_name }}</strong><br>
-                            <span class="subtitle">&#8377;{{ item.product.price }} / {{ item.product.get_unit_type_display }} (+{{ item.product.gst_rate }}% GST)</span>
-                        </td>
-                        <td>{{ item.product.store.store_name }}</td>
-                        <td>
-                            <form method="post" class="inline-form">
-                                {% csrf_token %}
-                                <input type="hidden" name="action" value="update_item">
-                                <input type="hidden" name="item_id" value="{{ item.id }}">
-                                <input class="inline-input" type="number" name="quantity" value="{{ item.quantity }}" min="{{ item.product.min_order_quantity }}" max="{{ item.product.available_stock_count }}" style="width: 75px;">
-                                <button type="submit" class="btn btn-secondary btn-sm">Update</button>
-                            </form>
-                        </td>
-                        <td>&#8377;{{ item.line_total }}</td>
-                        <td>
-                            <form method="post">
-                                {% csrf_token %}
-                                <input type="hidden" name="action" value="remove_item">
-                                <input type="hidden" name="item_id" value="{{ item.id }}">
-                                <button type="submit" class="btn btn-danger btn-sm">Remove</button>
-                            </form>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
+<div class="cart-layout">
+    <div class="cart-items-col">
+        {% for group in store_groups %}
+        <div class="card cart-store-group" style="margin-bottom: 1rem;" data-store-id="{{ group.store.id }}" data-subtotal="{{ group.subtotal }}" data-gst="{{ group.gst_total }}" data-delivery="{{ group.delivery_fee }}">
+            <div class="cart-store-header">
+                <div>
+                    <h2 style="margin: 0;">{{ group.store.store_name }}</h2>
+                    <span class="subtitle">
+                        {% if group.store.city or group.store.state %}{{ group.store.city }}{% if group.store.city and group.store.state %}, {% endif %}{{ group.store.state }}{% endif %}
+                        &middot; <span id="store-est-days-{{ group.store.id }}">Est. Delivery: {{ group.estimated_days }} day(s)</span>
+                    </span>
+                </div>
+                <div style="text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: 0.35rem;">
+                    <span class="pill pill-blue" id="store-delivery-pill-{{ group.store.id }}">Delivery: &#8377;{{ group.delivery_fee }}</span>
+                    <label style="font-size: 0.78rem; color: var(--muted); display: flex; align-items: center; gap: 0.4rem;">
+                        <span>Transport:</span>
+                        <select class="cart-transport-select" data-store-id="{{ group.store.id }}" style="font-size: 0.8rem; padding: 0.2rem 0.45rem; width: auto;" onchange="updateCartTransportMode(this)">
+                            {% for opt in group.transport_options %}
+                            <option value="{{ opt.mode }}" data-fee="{{ opt.delivery_fee }}" data-days="{{ opt.estimated_days }}" {% if opt.mode == group.selected_transport_mode %}selected{% endif %}>
+                                {{ opt.label }} (&#8377;{{ opt.delivery_fee }} &middot; {{ opt.estimated_days }}d)
+                            </option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                </div>
+            </div>
+
+            <div class="cart-item-list">
+                {% for entry in group.items %}
+                {% with item=entry.obj %}
+                <div class="cart-item-row">
+                    <div class="cart-item-info">
+                        <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.2rem;">
+                            <span class="pill">{{ item.product.category }}</span>
+                            <strong>{{ item.product.product_name }}</strong>
+                        </div>
+                        <div class="subtitle">
+                            SKU: {{ item.product.sku }} &middot; {{ item.product.company_name }} &middot; {{ item.product.capacity }}
+                        </div>
+                        <div class="subtitle" style="margin-top: 0.25rem;">
+                            &#8377;{{ item.product.price }} / {{ item.product.get_unit_type_display }} (+{{ item.product.gst_rate }}% GST)
+                            &middot; MOQ {{ item.product.min_order_quantity }}
+                            &middot; <span style="color: var(--success); font-weight: 600;">{{ item.product.available_stock_count }} in stock</span>
+                        </div>
+                    </div>
+
+                    <div class="cart-item-controls">
+                        <form method="post" class="qty-stepper-form">
+                            {% csrf_token %}
+                            <input type="hidden" name="action" value="update_item">
+                            <input type="hidden" name="item_id" value="{{ item.id }}">
+                            <div class="qty-stepper">
+                                <button type="button" class="qty-step-btn" onclick="stepCartQty(this, -1)" aria-label="Decrease quantity">&minus;</button>
+                                <input class="inline-input" type="number" name="quantity" value="{{ item.quantity }}" min="{{ item.product.min_order_quantity }}" max="{{ item.product.available_stock_count }}">
+                                <button type="button" class="qty-step-btn" onclick="stepCartQty(this, 1)" aria-label="Increase quantity">+</button>
+                            </div>
+                            <button type="submit" class="btn btn-secondary btn-sm">Update</button>
+                        </form>
+
+                        <div class="cart-line-price">
+                            <strong>&#8377;{{ entry.taxed_line }}</strong>
+                            <span class="subtitle">incl. &#8377;{{ entry.gst_line }} GST</span>
+                        </div>
+
+                        <form method="post">
+                            {% csrf_token %}
+                            <input type="hidden" name="action" value="remove_item">
+                            <input type="hidden" name="item_id" value="{{ item.id }}">
+                            <button type="submit" class="btn btn-danger btn-sm" title="Remove item">&times;</button>
+                        </form>
+                    </div>
+                </div>
+                {% endwith %}
+                {% endfor %}
+            </div>
+
+            <div class="cart-store-footer">
+                <span>Store Subtotal: <strong>&#8377;{{ group.subtotal }}</strong> + GST <strong>&#8377;{{ group.gst_total }}</strong> + Delivery <strong id="store-footer-delivery-{{ group.store.id }}">&#8377;{{ group.delivery_fee }}</strong></span>
+                <strong id="store-grand-total-{{ group.store.id }}">Order Est: &#8377;{{ group.grand_total }}</strong>
+            </div>
         </div>
-        <p style="margin-top: 1rem; font-size: 1.05rem;">Estimated Items Total (before GST &amp; delivery): <strong>&#8377;{{ cart.total_amount }}</strong></p>
+        {% endfor %}
     </div>
 
-    <div class="card">
-        <h2>Delivery Details &amp; Place Order</h2>
+    <div class="card cart-summary-card">
+        <h2>Order Summary &amp; Checkout</h2>
+        <div class="cart-summary-rows">
+            <div><span>Items Subtotal ({{ cart_summary.items_count }} units)</span><strong id="cart-subtotal-val" data-val="{{ cart_summary.subtotal }}">&#8377;{{ cart_summary.subtotal }}</strong></div>
+            <div><span>Estimated GST</span><strong id="cart-gst-val" data-val="{{ cart_summary.gst_total }}">&#8377;{{ cart_summary.gst_total }}</strong></div>
+            <div><span>Estimated Delivery Fee</span><strong id="cart-delivery-total">&#8377;{{ cart_summary.delivery_total }}</strong></div>
+            <div class="cart-summary-total"><span>Estimated Payable Total</span><strong id="cart-grand-total">&#8377;{{ cart_summary.grand_total }}</strong></div>
+        </div>
+        {% if cart_summary.store_count > 1 %}
+        <div class="alert alert-info" style="margin-bottom: 1rem;">
+            Your cart contains items from <strong>{{ cart_summary.store_count }} wholesalers</strong> and will automatically split into {{ cart_summary.store_count }} trackable orders.
+        </div>
+        {% endif %}
+
         <form method="post">
             {% csrf_token %}
             <input type="hidden" name="action" value="checkout">
+            {% for group in store_groups %}
+            <input type="hidden" name="transport_mode_{{ group.store.id }}" id="hidden_mode_{{ group.store.id }}" value="{{ group.selected_transport_mode }}">
+            {% endfor %}
             <div class="form-group">
                 <label>Delivery Address *</label>
                 <input type="text" name="delivery_address" value="{{ user.shipping_address }}" required>
@@ -94,17 +168,83 @@
                 <label>Payment Option</label>
                 <select name="payment_choice">
                     <option value="now">Standard Order (Pay via UPI / Bank / Cash on Order Page)</option>
-                    <option value="credit">Buy on Credit / Pay Later (Available Credit: &#8377;{{ user.available_credit }} / &#8377;{{ user.credit_limit }})</option>
+                    <option value="credit">Buy on Credit / Pay Later (Allowed down to -&#8377;{{ user.credit_limit }} | Current: {% if user.credit_used > 0 %}-&#8377;{{ user.credit_used }}{% else %}&#8377;0.00{% endif %}, Room: &#8377;{{ user.available_credit }})</option>
                 </select>
             </div>
-            <button type="submit" class="btn btn-primary" style="width: 100%;">Confirm &amp; Place Wholesale Order</button>
+            <button type="submit" class="btn btn-primary btn-lg" style="width: 100%;">Confirm &amp; Place Wholesale Order</button>
         </form>
     </div>
 </div>
+<script>
+function stepCartQty(btn, delta) {
+    var wrap = btn.closest('.qty-stepper');
+    if (!wrap) return;
+    var input = wrap.querySelector('input[type="number"]');
+    if (!input) return;
+    var min = parseInt(input.min || '1', 10);
+    var max = parseInt(input.max || '999999', 10);
+    var val = (parseInt(input.value || min, 10) || min) + delta;
+    input.value = String(Math.max(min, Math.min(max, val)));
+}
+
+function updateCartTransportMode(selectEl) {
+    var storeId = selectEl.getAttribute('data-store-id');
+    var selectedOpt = selectEl.options[selectEl.selectedIndex];
+    if (!storeId || !selectedOpt) return;
+
+    var fee = parseFloat(selectedOpt.getAttribute('data-fee') || '0') || 0;
+    var days = selectedOpt.getAttribute('data-days') || '3';
+
+    var hiddenInput = document.getElementById('hidden_mode_' + storeId);
+    if (hiddenInput) hiddenInput.value = selectEl.value;
+
+    var groupEl = selectEl.closest('.cart-store-group');
+    if (groupEl) {
+        groupEl.setAttribute('data-delivery', fee.toFixed(2));
+        var subtotal = parseFloat(groupEl.getAttribute('data-subtotal') || '0') || 0;
+        var gst = parseFloat(groupEl.getAttribute('data-gst') || '0') || 0;
+        var estTotal = subtotal + gst + fee;
+
+        var pillEl = document.getElementById('store-delivery-pill-' + storeId);
+        if (pillEl) pillEl.innerHTML = 'Delivery: &#8377;' + fee.toFixed(2);
+        var daysEl = document.getElementById('store-est-days-' + storeId);
+        if (daysEl) daysEl.textContent = 'Est. Delivery: ' + days + ' day(s)';
+        var footerDelEl = document.getElementById('store-footer-delivery-' + storeId);
+        if (footerDelEl) footerDelEl.innerHTML = '&#8377;' + fee.toFixed(2);
+        var totalEl = document.getElementById('store-grand-total-' + storeId);
+        if (totalEl) totalEl.innerHTML = 'Order Est: &#8377;' + estTotal.toFixed(2);
+    }
+
+    var deliverySum = 0;
+    document.querySelectorAll('.cart-store-group').forEach(function (g) {
+        deliverySum += parseFloat(g.getAttribute('data-delivery') || '0') || 0;
+    });
+    var subEl = document.getElementById('cart-subtotal-val');
+    var gstEl = document.getElementById('cart-gst-val');
+    var cartSub = subEl ? (parseFloat(subEl.getAttribute('data-val') || '0') || 0) : 0;
+    var cartGst = gstEl ? (parseFloat(gstEl.getAttribute('data-val') || '0') || 0) : 0;
+
+    var delTotEl = document.getElementById('cart-delivery-total');
+    if (delTotEl) delTotEl.innerHTML = '&#8377;' + deliverySum.toFixed(2);
+    var grandTotEl = document.getElementById('cart-grand-total');
+    if (grandTotEl) grandTotEl.innerHTML = '&#8377;' + (cartSub + cartGst + deliverySum).toFixed(2);
+    if (window.EasyMartI18n) window.EasyMartI18n.refresh();
+}
+</script>
 {% else %}
-<div class="card">
-    <p class="subtitle">Your cart is empty. Browse products or scan a wholesaler's shop QR code to add stock.</p>
-    <a class="btn btn-primary btn-sm" href="{% url 'retailer_catalog' %}">Browse Catalog</a>
+<div class="card cart-empty-state">
+    <div class="cart-empty-icon">
+        <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
+            <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>
+        </svg>
+    </div>
+    <h2>Your Wholesale Cart is Empty</h2>
+    <p class="subtitle">Browse live wholesaler catalogs or scan a supplier's QR storefront to add bulk items.</p>
+    <div style="display: flex; gap: 0.75rem; justify-content: center; flex-wrap: wrap; margin-top: 1rem;">
+        <a class="btn btn-primary" href="{% url 'retailer_catalog' %}">Browse Wholesale Catalog</a>
+        <a class="btn btn-secondary" href="{% url 'retailer_shops' %}">Explore Wholesale Shops</a>
+    </div>
 </div>
 {% endif %}
 {% endblock %}

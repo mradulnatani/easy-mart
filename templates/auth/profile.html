@@ -3,14 +3,29 @@
 
 {% block content %}
 <div class="card" style="max-width: 680px; margin: 1rem auto;">
-    <h1>Account Profile</h1>
-    <p class="subtitle">Username: <strong>{{ user.username }}</strong> | Role: <span class="pill pill-blue">{{ user.get_role_display }}</span></p>
+    <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 0.75rem;">
+        <div class="avatar-circle avatar-circle-lg">
+            <img src="{{ user.avatar_url }}" alt="{{ user.display_name }}" onload="this.nextElementSibling.style.display='none';" onerror="this.style.display='none';">
+            <span class="avatar-fallback">{{ user.initial_letter }}</span>
+        </div>
+        <div>
+            <h1 style="margin: 0;">Account Profile</h1>
+            <p class="subtitle" style="margin: 0.2rem 0 0;">Username: <strong>{{ user.username }}</strong> | Role: <span class="pill pill-blue">{{ user.get_role_display }}</span></p>
+        </div>
+    </div>
     <form method="post" style="margin-top: 1rem;">
         {% csrf_token %}
         <div class="grid grid-2">
             <div class="form-group">
                 <label>Business / Shop Name</label>
                 <input type="text" name="business_name" value="{{ user.business_name }}">
+            </div>
+            <div class="form-group">
+                <label>Business / Trade Category</label>
+                <input type="text" name="business_category" list="profileCategoryList" value="{{ user.business_category }}" placeholder="e.g., Plastic &amp; Polymer Goods, Groceries, Electronics...">
+                <datalist id="profileCategoryList">
+                    {% for cat in trade_categories %}<option value="{{ cat }}">{% endfor %}
+                </datalist>
             </div>
             <div class="form-group">
                 <label>GST / Tax ID</label>

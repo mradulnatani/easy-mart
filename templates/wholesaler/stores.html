@@ -19,6 +19,24 @@
                 <label>Store Name *</label>
                 <input type="text" name="store_name" required>
             </div>
+            <div class="grid grid-2">
+                <div class="form-group">
+                    <label>Primary Wholesale Category *</label>
+                    <select name="business_category" onchange="var el=document.getElementById('new_store_custom_cat'); if(el){el.style.display=this.value==='__custom__'?'block':'none';}">
+                        {% for cat in trade_categories %}
+                            <option value="{{ cat }}" {% if cat == user.business_category %}selected{% endif %}>{{ cat }}</option>
+                        {% endfor %}
+                        <option value="__custom__">+ Other / Add New Category...</option>
+                    </select>
+                    <div id="new_store_custom_cat" style="margin-top: 0.45rem; display: none;">
+                        <input type="text" name="custom_business_category" placeholder="Enter custom wholesale category">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Additional Categories (optional, comma-separated)</label>
+                    <input type="text" name="additional_categories" placeholder="e.g., Packaging, Kitchen Storage, Hardware">
+                </div>
+            </div>
             <div class="form-group">
                 <label>Street Address *</label>
                 <input type="text" name="store_address" required>
@@ -46,7 +64,8 @@
     </div>
 
     <div class="card">
-        <h2>Add Multi-City / Multi-State Delivery Coverage</h2>
+        <h2>Add Transport &amp; City Delivery Rates</h2>
+        <p class="subtitle">Set delivery fees per transport vehicle (Truck, Bus Parcel, Train, Courier) and destination. Leave City/State blank for a default store-wide rate per vehicle.</p>
         <form method="post">
             {% csrf_token %}
             <input type="hidden" name="action" value="add_service_area">
@@ -60,23 +79,31 @@
             </div>
             <div class="grid grid-2">
                 <div class="form-group">
-                    <label>Target State *</label>
-                    <input type="text" name="state" placeholder="e.g., Maharashtra" required>
+                    <label>Transport Vehicle / Mode *</label>
+                    <select name="transport_mode" required>
+                        {% for val, label in transport_modes %}
+                            <option value="{{ val }}">{{ label }}</option>
+                        {% endfor %}
+                    </select>
                 </div>
                 <div class="form-group">
-                    <label>Target City *</label>
-                    <input type="text" name="city" placeholder="e.g., Pune" required>
+                    <label>Delivery Fee (&#8377;) *</label>
+                    <input type="number" step="0.01" name="delivery_fee" value="0.00" min="0" required>
+                </div>
+                <div class="form-group">
+                    <label>Target State (optional)</label>
+                    <input type="text" name="state" placeholder="e.g., Maharashtra (blank = all states)">
+                </div>
+                <div class="form-group">
+                    <label>Target City (optional)</label>
+                    <input type="text" name="city" placeholder="e.g., Pune (blank = state/store wide)">
                 </div>
                 <div class="form-group">
                     <label>Estimated Transit Days</label>
                     <input type="number" name="estimated_days" value="2" min="1">
                 </div>
-                <div class="form-group">
-                    <label>Delivery Fee (&#8377;)</label>
-                    <input type="number" step="0.01" name="delivery_fee" value="0.00" min="0">
-                </div>
             </div>
-            <button type="submit" class="btn btn-secondary">Save Service Area</button>
+            <button type="submit" class="btn btn-secondary">Save Delivery Rate</button>
         </form>
     </div>
 </div>
@@ -87,6 +114,13 @@
         <div style="display: flex; justify-content: space-between; align-items: start; gap: 1rem;">
             <div>
                 <h2 style="margin-bottom: 0.25rem;">{{ card.store.store_name }}</h2>
+                <div style="display: flex; gap: 0.35rem; flex-wrap: wrap; margin: 0.3rem 0 0.45rem;">
+                    {% for cat in card.store.all_categories %}
+                        <span class="pill pill-blue">{{ cat }}</span>
+                    {% empty %}
+                        <span class="pill">General Wholesale</span>
+                    {% endfor %}
+                </div>
                 <p class="subtitle">
                     {{ card.store.store_address }}, {{ card.store.city }}, {{ card.store.state }} - {{ card.store.pin_code }}
                 </p>
@@ -96,6 +130,23 @@
             </div>
         </div>
 
+        <form method="post" style="margin: 0.65rem 0 0.85rem; padding: 0.65rem; border: 1px solid var(--border); border-radius: 0.5rem;">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="update_store_categories">
+            <input type="hidden" name="store_id" value="{{ card.store.store_id }}">
+            <div class="grid grid-2" style="gap: 0.5rem;">
+                <div class="form-group" style="margin-bottom: 0.35rem;">
+                    <label style="font-size: 0.78rem;">Primary Trade Category</label>
+                    <input type="text" name="business_category" list="storeCatList" value="{{ card.store.business_category }}" placeholder="e.g., Plastic Goods, Groceries, Electronics">
+                </div>
+                <div class="form-group" style="margin-bottom: 0.35rem;">
+                    <label style="font-size: 0.78rem;">Additional Categories (comma-separated)</label>
+                    <input type="text" name="additional_categories" value="{{ card.store.additional_categories }}" placeholder="e.g., Hardware, Packaging, Beverages">
+                </div>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm">Update Store Categories</button>
+        </form>
+
         <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.75rem 0;">
             <a class="btn btn-primary btn-sm" href="{% url 'wholesaler_store_qr' card.store.store_id %}">View &amp; Print QR</a>
             <a class="btn btn-secondary btn-sm" href="{% url 'wholesaler_store_qr_download' card.store.store_id %}?format=png">Download PNG QR</a>
@@ -103,11 +154,12 @@
             <a class="btn btn-secondary btn-sm" href="{% url 'shop_products' card.store.store_id %}">Open Storefront</a>
         </div>
 
-        <h3 style="margin-top: 1rem;">Serviceable Cities &amp; States</h3>
+        <h3 style="margin-top: 1rem;">Transport Vehicles &amp; Serviceable Cities</h3>
         <div class="table-wrap">
             <table>
                 <thead>
                     <tr>
+                        <th>Transport Vehicle</th>
                         <th>City, State</th>
                         <th>Transit</th>
                         <th>Fee</th>
@@ -118,7 +170,14 @@
                 <tbody>
                     {% for area in card.store.service_areas.all %}
                     <tr>
-                        <td>{{ area.city }}, {{ area.state }}</td>
+                        <td><strong>{{ area.get_transport_mode_display }}</strong></td>
+                        <td>
+                            {% if area.city or area.state %}
+                                {{ area.city }}{% if area.city and area.state %}, {% endif %}{{ area.state }}
+                            {% else %}
+                                <span class="subtitle">All Destinations (Default)</span>
+                            {% endif %}
+                        </td>
                         <td>{{ area.estimated_days }} day(s)</td>
                         <td>&#8377;{{ area.delivery_fee }}</td>
                         <td>
@@ -138,7 +197,7 @@
                         </td>
                     </tr>
                     {% empty %}
-                    <tr><td colspan="5" class="subtitle">No delivery areas configured yet.</td></tr>
+                    <tr><td colspan="6" class="subtitle">No transport or city delivery rates configured yet.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -148,4 +207,7 @@
     <div class="card"><p class="subtitle">Register your first wholesale shop above to generate its QR code.</p></div>
     {% endfor %}
 </div>
+<datalist id="storeCatList">
+    {% for cat in trade_categories %}<option value="{{ cat }}">{% endfor %}
+</datalist>
 {% endblock %}

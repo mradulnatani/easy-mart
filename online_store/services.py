@@ -73,8 +73,10 @@ def ensure_default_store_for_wholesaler(user) -> StoreDetails | None:
     if existing is not None:
         return existing
     store_name = (user.business_name or '').strip() or f"{user.username}'s Wholesale Shop"
+    store_category = (getattr(user, 'business_category', '') or '').strip()[:80] or 'General Wholesale'
     return StoreDetails.objects.create(
         store_name=store_name,
+        business_category=store_category,
         store_address=(user.shipping_address or 'Main Market').strip(),
         city=(user.city or '').strip(),
         state=(user.state or '').strip(),
@@ -122,6 +124,70 @@ def adjust_stock_quantity(
             is_restock=True,
         )
     return stock
+
+
+@transaction.atomic
+def bulk_adjust_stock_quantities(*, updates: list[tuple[int, int, str, str]], user) -> int:
+    """
+    Atomically update multiple Stock quantities owned by `user` in sorted ID order,
+    recording ProductAudit rows and sending one grouped restock alert per store.
+    """
+    if not updates:
+        return 0
+
+    by_id: dict[int, tuple[int, str, str]] = {}
+    for product_id, new_qty, reason, notes in updates:
+        if new_qty < 0:
+            raise BusinessRuleError('Stock count cannot be negative.')
+        if reason not in ProductAudit.ReasonClass.values:
+            reason = ProductAudit.ReasonClass.STOCK_RESTOCK
+        by_id[product_id] = (new_qty, reason, (notes or '').strip()[:255])
+
+    sorted_ids = sorted(by_id.keys())
+    locked_stocks = list(
+        Stock.objects.select_for_update()
+        .select_related('store')
+        .filter(id__in=sorted_ids, store__owner=user)
+        .order_by('id')
+    )
+
+    updated_count = 0
+    restocked_by_store: dict[int, tuple[StoreDetails, list[Stock]]] = {}
+    audits_to_create: list[ProductAudit] = []
+
+    for stock in locked_stocks:
+        new_qty, reason, notes = by_id[stock.id]
+        old_qty = stock.available_stock_count
+        if new_qty == old_qty:
+            continue
+        stock.available_stock_count = new_qty
+        stock.save()
+        audits_to_create.append(
+            ProductAudit(
+                product=stock,
+                changed_by=user,
+                old_quantity=old_qty,
+                new_quantity=new_qty,
+                reason=reason,
+                notes=notes or 'Bulk dashboard update',
+            )
+        )
+        if new_qty > old_qty:
+            bucket = restocked_by_store.setdefault(stock.store_id, (stock.store, []))
+            bucket[1].append(stock)
+        updated_count += 1
+
+    if audits_to_create:
+        ProductAudit.objects.bulk_create(audits_to_create)
+
+    for store, restocked_products in restocked_by_store.values():
+        notify_previous_customers_stock_update(
+            store=store,
+            products=restocked_products,
+            is_restock=True,
+        )
+
+    return updated_count
 
 
 def _col_ref_to_index(cell_ref: str) -> int:
@@ -539,6 +605,48 @@ def import_stock_csv(*, csv_file, store: StoreDetails, user) -> dict:
     return import_stock_spreadsheet(upload_file=csv_file, store=store, user=user)
 
 
+def resolve_delivery_option(
+    *,
+    store: StoreDetails,
+    city: str,
+    state: str,
+    transport_mode: str = '',
+) -> tuple[Decimal, int, str]:
+    """
+    Determine (delivery_fee, estimated_days, resolved_transport_mode) from the store's
+    configured ServiceArea rates, taking both transport vehicle and destination city/state
+    into account.
+    """
+    clean_city = (city or '').strip()
+    clean_state = (state or '').strip()
+    mode = (transport_mode or '').strip().upper()
+    valid_mode = mode if mode in ServiceArea.TransportModes.values else ''
+
+    base_qs = ServiceArea.objects.filter(store=store, is_active=True)
+
+    candidates = []
+    if valid_mode:
+        if clean_city and clean_state:
+            candidates.append(base_qs.filter(city__iexact=clean_city, state__iexact=clean_state, transport_mode=valid_mode).first())
+        if clean_state:
+            candidates.append(base_qs.filter(city='', state__iexact=clean_state, transport_mode=valid_mode).first())
+        candidates.append(base_qs.filter(city='', state='', transport_mode=valid_mode).first())
+        if clean_city and clean_state:
+            candidates.append(base_qs.filter(city__iexact=clean_city, state__iexact=clean_state).first())
+    else:
+        if clean_city and clean_state:
+            candidates.append(base_qs.filter(city__iexact=clean_city, state__iexact=clean_state).first())
+        if clean_state:
+            candidates.append(base_qs.filter(city='', state__iexact=clean_state).first())
+        candidates.append(base_qs.filter(city='', state='').first())
+
+    match = next((sa for sa in candidates if sa is not None), None)
+    if match is not None:
+        return match.delivery_fee, match.estimated_days, (valid_mode or match.transport_mode)
+
+    return Decimal('0.00'), 3, (valid_mode or ServiceArea.TransportModes.TRUCK)
+
+
 @transaction.atomic
 def create_orders_for_items(
     *,
@@ -551,6 +659,8 @@ def create_orders_for_items(
     contact_phone: str,
     notes: str = '',
     use_credit: bool = False,
+    transport_mode: str = '',
+    transport_modes_by_store: dict[int, str] | None = None,
 ) -> list[Order]:
     """
     Group requested items by wholesaler store and create one Order per store,
@@ -579,7 +689,7 @@ def create_orders_for_items(
         stock = all_locked_stocks[stock_id]
         by_store.setdefault(stock.store_id, []).append((stock_id, merged_qty_by_stock_id[stock_id]))
 
-    prepared_orders: list[tuple[StoreDetails, Decimal, int, Decimal, list[tuple[Stock, int, Decimal]]]] = []
+    prepared_orders: list[tuple[StoreDetails, Decimal, int, Decimal, str, list[tuple[Stock, int, Decimal]]]] = []
     combined_grand_total = Decimal('0.00')
 
     for store_id in sorted(by_store.keys()):
@@ -587,14 +697,13 @@ def create_orders_for_items(
         store = StoreDetails.objects.get(id=store_id)
         locked_stocks = all_locked_stocks
 
-        service_area = ServiceArea.objects.filter(
+        chosen_mode = (transport_modes_by_store or {}).get(store_id, transport_mode)
+        delivery_fee, est_days, resolved_mode = resolve_delivery_option(
             store=store,
-            city__iexact=delivery_city.strip(),
-            state__iexact=delivery_state.strip(),
-            is_active=True,
-        ).first()
-        delivery_fee = service_area.delivery_fee if service_area else Decimal('0.00')
-        est_days = service_area.estimated_days if service_area else 3
+            city=delivery_city,
+            state=delivery_state,
+            transport_mode=chosen_mode,
+        )
 
         order_total = Decimal('0.00')
         validated_lines: list[tuple[Stock, int, Decimal]] = []
@@ -616,20 +725,21 @@ def create_orders_for_items(
             validated_lines.append((stock, qty, unit_price_with_tax))
 
         combined_grand_total += order_total + delivery_fee
-        prepared_orders.append((store, order_total, est_days, delivery_fee, validated_lines))
+        prepared_orders.append((store, order_total, est_days, delivery_fee, resolved_mode, validated_lines))
 
     if use_credit:
         User = get_user_model()
         retailer = User.objects.select_for_update().get(pk=retailer.pk)
         if combined_grand_total > retailer.available_credit:
+            projected = retailer.credit_used + combined_grand_total
             raise BusinessRuleError(
-                f'Credit limit exceeded: order total ₹{combined_grand_total} exceeds your '
-                f'available credit of ₹{retailer.available_credit} (limit ₹{retailer.credit_limit}).'
+                f'Credit limit exceeded: adding ₹{combined_grand_total} would bring your credit balance to '
+                f'-₹{projected} (allowed down to -₹{retailer.credit_limit}; remaining headroom ₹{retailer.available_credit}).'
             )
 
     created_orders: list[Order] = []
 
-    for store, order_total, est_days, delivery_fee, validated_lines in prepared_orders:
+    for store, order_total, est_days, delivery_fee, resolved_mode, validated_lines in prepared_orders:
         order = Order.objects.create(
             customer=retailer,
             store=store,
@@ -673,6 +783,7 @@ def create_orders_for_items(
 
         Shipment.objects.create(
             order=order,
+            transport_mode=resolved_mode,
             current_city=store.city,
             current_state=store.state,
             estimated_delivery_date=timezone.localdate() + timedelta(days=est_days),
@@ -692,7 +803,19 @@ def create_orders_for_items(
 
 
 @transaction.atomic
-def create_orders_from_cart(*, retailer, delivery_address: str, delivery_city: str, delivery_state: str, delivery_pincode: str, contact_phone: str, notes: str = '', use_credit: bool = False) -> list[Order]:
+def create_orders_from_cart(
+    *,
+    retailer,
+    delivery_address: str,
+    delivery_city: str,
+    delivery_state: str,
+    delivery_pincode: str,
+    contact_phone: str,
+    notes: str = '',
+    use_credit: bool = False,
+    transport_mode: str = '',
+    transport_modes_by_store: dict[int, str] | None = None,
+) -> list[Order]:
     cart = Cart.objects.filter(retailer=retailer).first()
     if not cart or not cart.items.exists():
         raise BusinessRuleError('Your cart is empty.')
@@ -708,6 +831,8 @@ def create_orders_from_cart(*, retailer, delivery_address: str, delivery_city: s
         contact_phone=contact_phone,
         notes=notes,
         use_credit=use_credit,
+        transport_mode=transport_mode,
+        transport_modes_by_store=transport_modes_by_store,
     )
     cart.items.all().delete()
     return orders
@@ -729,9 +854,10 @@ def apply_credit_to_order(*, order: Order, retailer) -> Order:
         return order
 
     if order.balance_due > retailer.available_credit:
+        projected = retailer.credit_used + order.balance_due
         raise BusinessRuleError(
-            f'Credit limit exceeded: balance due ₹{order.balance_due} exceeds available credit '
-            f'₹{retailer.available_credit} (limit ₹{retailer.credit_limit}).'
+            f'Credit limit exceeded: deferring ₹{order.balance_due} would bring your credit balance to '
+            f'-₹{projected} (allowed down to -₹{retailer.credit_limit}; remaining headroom ₹{retailer.available_credit}).'
         )
     order.is_credit_order = True
     order.save(update_fields=['is_credit_order', 'updated_at'])

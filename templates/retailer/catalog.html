@@ -11,10 +11,13 @@
 </div>
 
 <div class="card" style="margin-bottom: 1.25rem;">
-    <form method="get" class="inline-form">
-        <input class="inline-input" style="flex: 1; min-width: 180px;" type="text" name="q" value="{{ q }}" placeholder="Search product, SKU, or brand...">
-        <input class="inline-input" type="text" name="city" value="{{ city }}" placeholder="Delivery City">
-        <input class="inline-input" type="text" name="state" value="{{ state }}" placeholder="Delivery State">
+    <form method="get" class="inline-form" data-auto-filter="true">
+        <input class="inline-input" style="flex: 2; min-width: 210px;" type="search" name="q" list="catalogSuggestions" value="{{ q }}" placeholder="Fuzzy search product, SKU, brand, pack...">
+        <datalist id="catalogSuggestions">
+            {% for sug in search_suggestions %}<option value="{{ sug }}">{% endfor %}
+        </datalist>
+        <input class="inline-input" type="search" name="city" value="{{ city }}" placeholder="Delivery City" style="width: 130px;">
+        <input class="inline-input" type="search" name="state" value="{{ state }}" placeholder="Delivery State" style="width: 130px;">
         <select class="inline-input" name="store_id">
             <option value="">All Wholesalers</option>
             {% for s in stores %}
@@ -27,8 +30,33 @@
                 <option value="{{ cat }}" {% if category == cat %}selected{% endif %}>{{ cat }}</option>
             {% endfor %}
         </select>
-        <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+        <select class="inline-input" name="unit_type">
+            <option value="">All Units</option>
+            {% for val, label in unit_types %}
+                <option value="{{ val }}" {% if selected_unit == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+        </select>
+        <input class="inline-input" type="number" step="0.01" min="0" name="min_price" value="{{ min_price }}" placeholder="Min &#8377;" style="width: 95px;">
+        <input class="inline-input" type="number" step="0.01" min="0" name="max_price" value="{{ max_price }}" placeholder="Max &#8377;" style="width: 95px;">
+        <input class="inline-input" type="number" min="1" name="max_moq" value="{{ max_moq }}" placeholder="Max MOQ" style="width: 95px;">
+        <select class="inline-input" name="sort">
+            {% for val, label in sort_choices %}
+                <option value="{{ val }}" {% if sort == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+        </select>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.86rem; cursor: pointer;">
+            <input type="checkbox" name="in_stock" value="1" {% if in_stock_only %}checked{% endif %} style="width: auto; min-height: auto;">
+            In Stock Only
+        </label>
+        <button type="submit" class="btn btn-secondary btn-sm">Apply</button>
+        {% if has_active_filters %}
+            <a class="btn btn-secondary btn-sm" href="{% url 'retailer_catalog' %}">Clear</a>
+        {% endif %}
     </form>
+    <div class="filter-meta">
+        <span>Showing <strong>{{ products|length }}</strong> product(s) &middot; Filters apply automatically as you type or select.</span>
+        {% if q %}<span>Fuzzy search active for &ldquo;<strong>{{ q }}</strong>&rdquo;</span>{% endif %}
+    </div>
 </div>
 
 {% if recommendations %}

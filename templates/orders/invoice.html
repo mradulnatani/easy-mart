@@ -7,7 +7,7 @@
         <h1>Tax Invoice &amp; Delivery Challan</h1>
         <p class="subtitle">Order #{{ order.short_id }} ({{ order.order_id }})</p>
     </div>
-    <button onclick="window.print()" class="btn btn-primary">Print / Save PDF</button>
+    <button onclick="window.print()" class="btn btn-primary">Download / Print PDF</button>
 </div>
 
 <div class="card">
@@ -23,7 +23,7 @@
         <div style="text-align: right;">
             <strong>Invoice / Order #:</strong> {{ order.short_id }}<br>
             <strong>Date:</strong> {{ order.created_at|date:"d M Y, H:i" }}<br>
-            <strong>Status:</strong> {{ order.get_status_display }}<br>
+            <strong>Status:</strong> <span class="pill {{ order.status_badge_class }}">{{ order.get_status_display }}</span><br>
             <strong>Payment:</strong> {{ order.get_payment_status_display }}
         </div>
     </div>
@@ -39,6 +39,7 @@
         </div>
         <div>
             <strong>Logistics Details:</strong><br>
+            Transport Mode: {{ order.shipment.get_transport_mode_display|default:"Truck / Lorry" }}<br>
             LR / Tracking #: {{ order.shipment.tracking_number|default:"Pending" }}<br>
             Transporter: {{ order.shipment.transport_company|default:"-" }}<br>
             Vehicle / Driver: {{ order.shipment.vehicle_number|default:"-" }} / {{ order.shipment.driver_name|default:"-" }}<br>

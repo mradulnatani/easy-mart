@@ -1,5 +1,6 @@
 from decimal import Decimal
 import os
+from urllib.parse import quote
 import uuid
 
 from django.contrib.auth.models import AbstractUser, Group
@@ -15,6 +16,45 @@ def payment_proof_upload_path(instance, filename):
     return f'payment_proofs/{uuid.uuid4().hex}{safe_ext}'
 
 
+TRADE_CATEGORY_SUGGESTIONS = [
+    'Plastic & Polymer Goods',
+    'Groceries & FMCG',
+    'Grains, Pulses & Agri Commodities',
+    'Hardware & Building Materials',
+    'Electrical & Electronics',
+    'Textiles, Apparel & Footwear',
+    'Packaging & Paper Products',
+    'Pharmaceuticals & Medical Supplies',
+    'Home & Kitchen Appliances',
+    'Beverages & Dairy',
+    'Cosmetics & Personal Care',
+    'Stationery & Office Supplies',
+    'Auto Parts & Industrial Tools',
+    'General Wholesale / Multi-Category',
+]
+
+
+def normalize_category_list(*raw_values: str) -> list[str]:
+    """Parse single or comma-separated category strings into a deduplicated ordered list."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in raw_values:
+        for part in str(raw or '').split(','):
+            cleaned = part.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(cleaned)
+    return result
+
+
+def order_status_slug(status: str) -> str:
+    """Return CSS slug suffix matching Order.OrderStatus states."""
+    return (status or 'PENDING').lower().replace('_', '-')
+
+
 class CustomUser(AbstractUser):
     class Roles(models.TextChoices):
         WHOLESALER = 'WHOLESALER', 'Wholesaler'
@@ -22,6 +62,7 @@ class CustomUser(AbstractUser):
 
     role = models.CharField(max_length=20, choices=Roles.choices, default=Roles.RETAILER)
     business_name = models.CharField(max_length=150, blank=True, default='')
+    business_category = models.CharField(max_length=80, blank=True, default='')
     gst_number = models.CharField(max_length=20, blank=True, default='')
     phone_number = models.CharField(max_length=15, blank=False, null=False)
     shipping_address = models.CharField(max_length=255, blank=False, null=False)
@@ -61,6 +102,17 @@ class CustomUser(AbstractUser):
         return self.business_name or self.get_full_name() or self.username
 
     @property
+    def initial_letter(self):
+        return (self.display_name or self.username or 'U').strip()[:1].upper()
+
+    @property
+    def avatar_url(self):
+        return (
+            f"https://ui-avatars.com/api/?name={quote(self.initial_letter)}"
+            "&length=1&background=2563eb&color=ffffff&bold=true&rounded=true&size=128"
+        )
+
+    @property
     def credit_used(self):
         active_credit_orders = self.orders.filter(is_credit_order=True).exclude(
             status=Order.OrderStatus.CANCELLED
@@ -72,10 +124,22 @@ class CustomUser(AbstractUser):
         remaining = self.credit_limit - self.credit_used
         return remaining if remaining > Decimal('0.00') else Decimal('0.00')
 
+    @property
+    def credit_balance(self):
+        """Signed credit ledger balance for the buyer: ₹0.00 when clear, negative down to -credit_limit."""
+        return -self.credit_used
+
+    @property
+    def min_credit_balance(self):
+        """Lowest allowed negative balance (-credit_limit, e.g., -10000.00)."""
+        return -self.credit_limit
+
 
 class StoreDetails(models.Model):
     store_name = models.CharField(max_length=100)
     store_id = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
+    business_category = models.CharField(max_length=80, blank=True, default='General Wholesale')
+    additional_categories = models.CharField(max_length=255, blank=True, default='')
     store_address = models.CharField(max_length=255)
     city = models.CharField(max_length=80, blank=True, default='')
     state = models.CharField(max_length=80, blank=True, default='')
@@ -89,26 +153,50 @@ class StoreDetails(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
+    @property
+    def configured_categories(self) -> list[str]:
+        return normalize_category_list(self.business_category, self.additional_categories)
+
+    @property
+    def all_categories(self) -> list[str]:
+        stock_cats = [s.category for s in self.stocks.all() if getattr(s, 'category', '')]
+        return normalize_category_list(self.business_category, self.additional_categories, *stock_cats)
+
     def __str__(self):
         location = f"{self.city}, {self.state}".strip(', ')
         return f"{self.store_name} ({location})" if location else self.store_name
 
 
 class ServiceArea(models.Model):
+    class TransportModes(models.TextChoices):
+        TRUCK = 'TRUCK', 'Truck / Lorry'
+        TEMPO = 'TEMPO', 'Mini Truck / Tempo'
+        VAN = 'VAN', 'Delivery Van'
+        BUS = 'BUS', 'Bus Parcel / Travels'
+        TRAIN = 'TRAIN', 'Train / Rail Parcel'
+        COURIER = 'COURIER', 'Courier / Express'
+        PICKUP = 'PICKUP', 'Self Pickup'
+
     store = models.ForeignKey(StoreDetails, on_delete=models.CASCADE, related_name='service_areas')
-    state = models.CharField(max_length=80)
-    city = models.CharField(max_length=80)
+    state = models.CharField(max_length=80, blank=True, default='')
+    city = models.CharField(max_length=80, blank=True, default='')
     pin_code = models.CharField(max_length=10, blank=True, default='')
+    transport_mode = models.CharField(
+        max_length=20,
+        choices=TransportModes.choices,
+        default=TransportModes.TRUCK,
+    )
     estimated_days = models.PositiveIntegerField(default=2)
     delivery_fee = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
     is_active = models.BooleanField(default=True)
 
     class Meta:
-        unique_together = ('store', 'state', 'city')
-        ordering = ['state', 'city']
+        unique_together = ('store', 'state', 'city', 'transport_mode')
+        ordering = ['state', 'city', 'delivery_fee']
 
     def __str__(self):
-        return f"{self.store.store_name} -> {self.city}, {self.state}"
+        location = f"{self.city}, {self.state}".strip(', ') or 'All Cities'
+        return f"{self.store.store_name} -> {location} ({self.get_transport_mode_display()})"
 
 
 class Stock(models.Model):
@@ -289,22 +377,41 @@ class Order(models.Model):
         return self.balance_due <= Decimal('0.00')
 
     @property
+    def has_unsettled_balance(self):
+        return not self.is_fully_paid and self.status != self.OrderStatus.CANCELLED
+
+    @property
     def has_unsettled_credit(self):
-        return (
-            self.is_credit_order
-            and not self.is_fully_paid
-            and self.status != self.OrderStatus.CANCELLED
-        )
+        return self.is_credit_order and self.has_unsettled_balance
 
     @property
     def can_manage_payments(self):
         return self.status != self.OrderStatus.CANCELLED and (
-            self.status != self.OrderStatus.COMPLETED or self.has_unsettled_credit
+            self.status != self.OrderStatus.COMPLETED or self.has_unsettled_balance
         )
+
+    @property
+    def is_invoice_available_to_buyer(self):
+        """Buyers can view or download the invoice only once the order has been shipped."""
+        return self.status in {
+            self.OrderStatus.SHIPPED,
+            self.OrderStatus.IN_TRANSIT,
+            self.OrderStatus.OUT_FOR_DELIVERY,
+            self.OrderStatus.DELIVERED,
+            self.OrderStatus.COMPLETED,
+        }
 
     @property
     def short_id(self):
         return str(self.order_id)[:8].upper()
+
+    @property
+    def status_slug(self):
+        return order_status_slug(self.status)
+
+    @property
+    def status_badge_class(self):
+        return f'status-{self.status_slug}'
 
     def __str__(self):
         return f"Order {self.short_id} - {self.customer.username} ({self.status})"
@@ -355,12 +462,25 @@ class OrderStatusLog(models.Model):
     class Meta:
         ordering = ['-created_at']
 
+    @property
+    def status_slug(self):
+        return order_status_slug(self.status)
+
+    @property
+    def status_badge_class(self):
+        return f'status-{self.status_slug}'
+
     def __str__(self):
         return f"{self.order.short_id}: {self.status}"
 
 
 class Shipment(models.Model):
     order = models.OneToOneField(Order, on_delete=models.CASCADE, related_name='shipment')
+    transport_mode = models.CharField(
+        max_length=20,
+        choices=ServiceArea.TransportModes.choices,
+        default=ServiceArea.TransportModes.TRUCK,
+    )
     tracking_number = models.CharField(max_length=80, blank=True, default='')
     transport_company = models.CharField(max_length=120, blank=True, default='')
     driver_name = models.CharField(max_length=100, blank=True, default='')

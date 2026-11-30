@@ -71,7 +71,7 @@
                         <td><a href="{% url 'wholesaler_order_detail' o.order_id %}">#{{ o.short_id }}</a></td>
                         <td>{{ o.customer.display_name }}</td>
                         <td>{{ o.delivery_city }}, {{ o.delivery_state }}</td>
-                        <td><span class="pill pill-blue">{{ o.get_status_display }}</span></td>
+                        <td><span class="pill {{ o.status_badge_class }}">{{ o.get_status_display }}</span></td>
                         <td>&#8377;{{ o.balance_due }}</td>
                     </tr>
                     {% empty %}

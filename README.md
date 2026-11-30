@@ -15,28 +15,33 @@ Easy-Mart is a mobile-first Django web application and REST API built for **Whol
 - **Automatic Shop Setup**: Registering as a wholesaler automatically creates their initial [`StoreDetails`](online_store/models.py) storefront from their business profile.
 
 ### Wholesaler Portal
-- **Stores, Multi-City Coverage & Shop QR Codes**:
-  - Configure serviceable cities/states with transit times and delivery fees ([`ServiceArea`](online_store/models.py)).
+- **Stores, Multi-Category Wholesale Verticals, Transport-Mode + Multi-City Delivery Rates & Shop QR Codes**:
+  - Support wholesalers and retailers across any trade vertical (`Plastic & Polymer Goods`, `Groceries & FMCG`, `Hardware & Building Materials`, `Electrical & Electronics`, `Textiles, Apparel & Footwear`, `Packaging & Paper Products`, `Pharmaceuticals & Medical Supplies`, and **custom categories** added during registration, profile updates, or per-store management) via [`CustomUser.business_category`](online_store/models.py) and [`StoreDetails`](online_store/models.py) (`business_category` + `additional_categories`).
+  - Configure delivery fees and transit times by **transport vehicle / mode** (`Truck / Lorry`, `Mini Truck / Tempo`, `Delivery Van`, `Bus Parcel / Travels`, `Train / Rail Parcel`, `Courier / Express`, `Self Pickup`) alongside city/state coverage—or leave city/state blank for store-wide rates per transport mode ([`ServiceArea`](online_store/models.py), [`resolve_delivery_option`](online_store/services.py)).
   - View, print, and download each shop's **QR code** in **PNG** or **SVG** format (generated in pure Python by [`online_store/qr.py`](online_store/qr.py)).
   - Scanning the QR code redirects any retailer or customer straight to `/store/shop/<store_id>/` to browse that wholesaler's live products.
 - **Stock Count Maintenance & Audit Trail**:
-  - Add products manually or bulk upload/update via **Excel (`.xlsx`)** or **CSV (`.csv`)** ([`import_stock_spreadsheet`](online_store/services.py))—no target-store selection required; flexible column aliases, currency symbols, and encodings (`utf-8`, `cp1252`, `latin-1`) are handled automatically.
+  - Add products manually, edit multiple product stock quantities together in one atomic click (`Update All Modified` / `bulk_adjust_stock` preserving active filters and scroll position), or bulk upload/update via **Excel (`.xlsx`)** or **CSV (`.csv`)** ([`import_stock_spreadsheet`](online_store/services.py))—no target-store selection required; flexible column aliases, currency symbols, and encodings (`utf-8`, `cp1252`, `latin-1`) are handled automatically.
   - Export current inventory to CSV, monitor low-stock alerts, and track every stock change (restock, order deduction, cancellation restore, damaged goods, discrepancy correction) in [`ProductAudit`](online_store/models.py).
+- **Order Queues, Instant Auto-Filtering & Fuzzy Search**:
+  - Dedicated queue chips on both Wholesaler and Retailer order pages (`Pending Approval`, `Packing & Dispatch`, `In Transit`, `Awaiting Confirmation`, `Verify Payments`, `Unsettled Dues` for wholesalers; `Active Orders`, `Confirm Delivery`, `Settle Dues`, `Credit Orders`, `Completed`, `Cancelled` for retailers).
+  - Typo-tolerant **fuzzy search** ([`online_store/search.py`](online_store/search.py)) across products, SKUs, brands, shops, cities, and order/tracking IDs, with price-range (`min_price`/`max_price`), unit, MOQ, stock-state, and price/stock/total sort options across web views and `/store/api/products/`.
+  - Auto-applying `data-auto-filter` forms immediately submit dropdown/checkbox changes and debounce search typing (`380ms`) while preserving input focus/caret position—no extra Filter click required.
 - **Order & Logistics Management**:
-  - Update order statuses (`PENDING` → `CONFIRMED` → `PACKED` → `SHIPPED` → `IN_TRANSIT` → `OUT_FOR_DELIVERY` → `DELIVERED`), attach LR/tracking numbers, transport company, driver name/phone, vehicle number, current city/state, and ETA ([`Shipment`](online_store/models.py)).
-  - Cancelled and fully settled completed orders are strictly read-only (`View` only); **credit-based completed orders** with an unsettled balance keep the `Manage` payment ledger controls active until fully paid while keeping status and shipment locked.
+  - Update order statuses across all 9 color-coded states (`PENDING`, `CONFIRMED`, `PACKED`, `SHIPPED`, `IN_TRANSIT`, `OUT_FOR_DELIVERY`, `DELIVERED`, plus terminal `COMPLETED` and `CANCELLED` states), select or switch the **transport vehicle / mode** with auto-filled route/vehicle delivery rates (atomically recalculating order `grand_total` and ledger `balance_due` via [`recalculate_order_payments`](online_store/services.py)), attach LR/tracking numbers, transport company, driver name/phone, vehicle number, current city/state, and ETA (validated against past dates on both web & API) ([`Shipment`](online_store/models.py)). Each state renders with its own distinct badge and timeline indicator colors on both Wholesaler and Retailer dashboards, order lists, order detail timelines, and invoices.
+  - Cancelled and fully settled completed orders are strictly read-only (`View` only); **any completed order (credit or regular)** with an unsettled balance keeps the `Manage` payment ledger controls active until fully paid while keeping status and shipment locked.
 - **Payment Ledger & Verification**:
   - SQL-aggregated receivables and collected totals (excluding cancelled orders), retailer-wise billed/paid/due ledger, UPI proof verification, and verified Cash/Cheque/Bank payment recording.
 
 ### Retailer Portal
-- **Browse All Wholesalers & Catalog**:
-  - View every registered wholesale shop on the dashboard and `/store/retailer/shops/`, or filter products by city, state, wholesaler, category, or SKU.
+- **Browse Multi-Category Wholesalers & Catalog**:
+  - Filter registered wholesale shops and products by **trade category**, city, state, wholesaler, unit type, MOQ, price range, or fuzzy search on the retailer dashboard, `/store/retailer/shops/`, and `/store/retailer/catalog/`.
 - **Cart, Multi-Wholesaler Checkout & Reordering**:
-  - Add items respecting minimum order quantities (MOQ) and available stock; checkout splits multi-wholesaler carts into separate trackable orders with deterministic sorted row locking (`select_for_update`), duplicate-line merging, and atomic credit-limit locking.
-  - One-click reorder from past orders and printable tax invoices / delivery challans.
-- **₹10,000 Credit Limit & UPI-Only Proof**:
-  - Every retailer has a default **₹10,000.00 credit limit** to defer payment at checkout or on unpaid orders without being prompted for a payment type or proof during credit ordering.
-  - Unsettled credit orders retain a `Settle Ledger` button even after delivery completion; cancelled orders always show `₹0.00` balance due (`No Due`) and free the retailer's credit limit.
+  - Add products respecting minimum order quantities (MOQ) and available stock, choose the **transport vehicle / mode** (Truck, Bus Parcel, Train, Courier, etc.) per wholesale store in the cart with live delivery-fee & total recalculation, and split multi-wholesaler carts into separate trackable orders with deterministic sorted row locking (`select_for_update`), duplicate-line merging, and atomic credit-limit locking.
+  - One-click reorder from past orders, plus printable/downloadable tax invoices / delivery challans gated for buyers until the order status reaches **`SHIPPED`** (preventing premature invoice downloads while payments/settlements are still pending before dispatch).
+- **Negative-Balance Credit Ledger (Allowed down to `-₹10,000`) & UPI-Only Proof**:
+  - Every retailer account starts at `₹0.00` and is allowed to go negative down to **`-₹10,000.00`** (`credit_balance` / `min_credit_balance` on [`CustomUser`](online_store/models.py)) to defer payment at checkout or on unpaid orders; any owed or credit balance is highlighted in prominent **red as a negative amount (`-₹...`)** across the retailer dashboard, orders, payments ledger, and order detail pages so buyers always see what they owe wholesalers until settled.
+  - Any order with an unsettled balance due retains a `Settle Ledger` button on the retailer dashboard, orders, payments, and order detail pages even after delivery completion; cancelled orders always show `₹0.00` balance due (`No Due`) and free the retailer's credit limit.
   - When submitting a payment, the proof/screenshot upload field is shown and accepted **only when `UPI` is selected**.
 - **Two-Step Delivery Confirmation**:
   - Wholesalers mark orders `DELIVERED`, and retailers confirm receipt (`Confirm Delivery Received`) to transition the order to `COMPLETED`.
@@ -47,7 +52,8 @@ Easy-Mart is a mobile-first Django web application and REST API built for **Whol
   - Bounded SQL + hybrid order-history recommendation engine ([`online_store/recommendations.py`](online_store/recommendations.py)) scores products by repeat-order frequency/recency, category/brand/store affinity, collaborative filtering, and local delivery coverage.
 
 ### Mobile-First Responsive UI
-- Built with Django HTML templates ([`templates/`](templates/)) and responsive CSS ([`static/css/app.css`](static/css/app.css)), featuring a collapsible top menu, fixed mobile bottom navigation bar with floating badges, 2×2 stat cards, `16px` inputs (preventing mobile auto-zoom), and 44px touch targets.
+- **Mobile-First UI & Smart Defaults**:
+  - Built with Django HTML templates ([`templates/`](templates/)) and minimalist responsive CSS ([`static/css/app.css`](static/css/app.css)) inspired by structured institutional web design (`#00629b` primary palette, sharp `4px`/`6px` architectural radii, clean flat underline top navigation, tablet/mobile collapse drawer, back-to-top navigation, centered minimalist landing overview, and clean slate footer). Features an **optimized English ↔ Hindi (`EN | हिं`) language toggle** backed by a single cacheable JSON dictionary ([`static/i18n/hi.json`](static/i18n/hi.json) + [`static/js/i18n.js`](static/js/i18n.js) covering templates, form placeholders, Django alert toasts, validation errors, and notifications — zero overhead in English default mode, `sessionStorage`-cached JSON loading and reversible `WeakMap` DOM translation when switched to Hindi), a **device-time-aware Light/Dark theme** (`Auto` switches automatically to Dark between 6:00 PM and 6:00 AM local time, with a manual `Auto / Dark / Light` navbar toggle), top-right profile menu with Google-style first-letter avatar photo (`ui-avatars.com` + inline initial fallback), shopping cart icon in the navbar, fixed mobile bottom navigation bar with floating badges, `100dvh` full-bleed sticky layout, 2×2 stat cards, live **Active Retail Buyers** counter, and a store-grouped **Order Summary & Checkout** cart screen with per-vehicle freight selection, quantity steppers, and GST breakdown.
 
 ---
 
@@ -76,6 +82,7 @@ easy-mart/
 │   ├── permissions.py          # IsWholesaler, IsRetailer, IsStoreOwner
 │   ├── qr.py                   # Pure-Python QR code generator (SVG & PNG)
 │   ├── recommendations.py      # Retailer order-history recommendation engine
+│   ├── search.py               # Fuzzy search, stock/order filters, sort options & order queues
 │   ├── serializer.py           # DRF serializers with read-only ownership fields
 │   ├── services.py             # Transactional business logic, sorted locking, deferred emails & .xlsx/.csv importer
 │   ├── tests.py                # End-to-end, concurrency & security test suite
@@ -132,6 +139,18 @@ easy-mart/
    python manage.py runserver
    ```
    Open `http://127.0.0.1:8000/` in your browser (or via your local network IP on a mobile phone with `python manage.py runserver 0.0.0.0:8000`).
+
+---
+
+## Deploying to Vercel
+
+- [easy_mart/settings.py](easy_mart/settings.py) automatically recognizes `easy-mart-beta.vercel.app`, `.vercel.app`, `VERCEL_URL`, `VERCEL_BRANCH_URL`, and `VERCEL_PROJECT_PRODUCTION_URL` in `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS` (with `https://`), and `CSRF_TRUSTED_ORIGINS`, configures `SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')`, and sets `DISABLE_SERVER_SIDE_CURSORS = True` when using Supabase/PgBouncer transaction pooler URLs (`pgbouncer` / `supa` / port `6543`).
+- In **Vercel Project Settings → Environment Variables**, configure:
+  - `SECRET_KEY` (required when `DEBUG=False`)
+  - `DEBUG=False`
+  - `DATABASE_URL` or `POSTGRES_URL` (from a hosted PostgreSQL database such as Neon, Supabase, or Vercel Postgres; Vercel cannot connect to `localhost:5432`, and SSL query params like `?sslmode=require` are supported automatically)
+  - Optional: `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, `CORS_ALLOWED_ORIGINS`
+- Run `DATABASE_URL="<your-non-pooling-postgres-url>" python manage.py migrate` once before serving traffic so tables exist on the hosted database.
 
 ---
 

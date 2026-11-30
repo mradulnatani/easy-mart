@@ -11,11 +11,30 @@
 </div>
 
 <div class="card" style="margin-bottom: 1.25rem;">
-    <form method="get" class="inline-form">
-        <input class="inline-input" style="flex: 1; min-width: 200px;" type="text" name="q" value="{{ q }}" placeholder="Search shop or wholesaler name...">
-        <input class="inline-input" type="text" name="city" value="{{ city }}" placeholder="City">
-        <input class="inline-input" type="text" name="state" value="{{ state }}" placeholder="State">
-        <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+    <form method="get" class="inline-form" data-auto-filter="true">
+        <input class="inline-input" style="flex: 2; min-width: 210px;" type="search" name="q" value="{{ q }}" placeholder="Fuzzy search shop, trade category, wholesaler, PIN, or city...">
+        <select class="inline-input" name="category">
+            <option value="">All Trade Categories</option>
+            {% for cat in categories %}
+                <option value="{{ cat }}" {% if category == cat %}selected{% endif %}>{{ cat }}</option>
+            {% endfor %}
+        </select>
+        <input class="inline-input" type="search" name="city" value="{{ city }}" placeholder="City" style="width: 140px;">
+        <input class="inline-input" type="search" name="state" value="{{ state }}" placeholder="State" style="width: 140px;">
+        <select class="inline-input" name="sort">
+            <option value="">Sort: Default / Best Match</option>
+            <option value="name_asc" {% if sort == 'name_asc' %}selected{% endif %}>Shop Name: A to Z</option>
+            <option value="products_desc" {% if sort == 'products_desc' %}selected{% endif %}>Most Products Listed</option>
+            <option value="newest" {% if sort == 'newest' %}selected{% endif %}>Newest Shops</option>
+        </select>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.86rem; cursor: pointer;">
+            <input type="checkbox" name="has_stock" value="1" {% if has_stock %}checked{% endif %} style="width: auto; min-height: auto;">
+            In-Stock Shops Only
+        </label>
+        <button type="submit" class="btn btn-secondary btn-sm">Apply</button>
+        {% if has_active_filters %}
+            <a class="btn btn-secondary btn-sm" href="{% url 'retailer_shops' %}">Clear</a>
+        {% endif %}
     </form>
 </div>
 
@@ -23,6 +42,13 @@
     {% for store in stores %}
     <div class="card">
         <h3 style="margin-bottom: 0.25rem;">{{ store.store_name }}</h3>
+        <div style="display: flex; gap: 0.35rem; flex-wrap: wrap; margin: 0.35rem 0 0.5rem;">
+            {% for cat in store.all_categories %}
+                <span class="pill pill-green">{{ cat }}</span>
+            {% empty %}
+                <span class="pill">General Wholesale</span>
+            {% endfor %}
+        </div>
         <p class="subtitle">
             {{ store.store_address }}{% if store.city %}, {{ store.city }}{% endif %}{% if store.state %}, {{ store.state }}{% endif %} - {{ store.pin_code }}
             {% if store.phone_number %}<br>Tel: {{ store.phone_number }}{% endif %}

@@ -22,14 +22,19 @@
         <div class="stat-label">Orders In Transit</div>
         <div class="stat-value">{{ in_transit_count }}</div>
     </div>
-    <div class="card stat-card">
+    <div class="card stat-card {% if total_due > 0 %}stat-card-debt{% endif %}">
         <div class="stat-label">Outstanding Balance</div>
-        <div class="stat-value">&#8377;{{ total_due }}</div>
+        <div class="stat-value {% if total_due > 0 %}balance-negative{% else %}balance-settled{% endif %}">
+            {% if total_due > 0 %}-&#8377;{{ total_due }}{% else %}&#8377;0.00{% endif %}
+        </div>
+        <span class="subtitle">{% if total_due > 0 %}You owe wholesalers across active orders{% else %}All invoices settled{% endif %}</span>
     </div>
-    <div class="card stat-card">
-        <div class="stat-label">Available Credit</div>
-        <div class="stat-value" style="color: #0f766e;">&#8377;{{ user.available_credit }}</div>
-        <span class="subtitle">Limit: &#8377;{{ user.credit_limit }}</span>
+    <div class="card stat-card {% if user.credit_used > 0 %}stat-card-debt{% endif %}">
+        <div class="stat-label">Credit Ledger Balance</div>
+        <div class="stat-value {% if user.credit_used > 0 %}balance-negative{% else %}balance-settled{% endif %}">
+            {% if user.credit_used > 0 %}-&#8377;{{ user.credit_used }}{% else %}&#8377;0.00{% endif %}
+        </div>
+        <span class="subtitle">Allowed down to -&#8377;{{ user.credit_limit }} &middot; Room: &#8377;{{ user.available_credit }}</span>
     </div>
 </div>
 
@@ -67,12 +72,23 @@
                     <tr>
                         <td><a href="{% url 'retailer_order_detail' o.order_id %}">#{{ o.short_id }}</a></td>
                         <td>{{ o.store.store_name }}</td>
-                        <td><span class="pill pill-blue">{{ o.get_status_display }}</span></td>
+                        <td><span class="pill {{ o.status_badge_class }}">{{ o.get_status_display }}</span></td>
                         <td>
                             {% if o.shipment.tracking_number %}{{ o.shipment.tracking_number }}<br>{% endif %}
                             <span class="subtitle">{{ o.shipment.estimated_delivery_date|default:"-" }}</span>
                         </td>
-                        <td>{% if o.status == 'CANCELLED' %}-{% else %}&#8377;{{ o.balance_due }}{% endif %}</td>
+                        <td>
+                            {% if o.status == 'CANCELLED' %}
+                                -
+                            {% else %}
+                                {% if o.has_unsettled_balance %}
+                                    <span class="balance-negative">-&#8377;{{ o.balance_due }}</span>
+                                    <br><a class="btn btn-primary btn-sm" style="margin-top: 0.35rem;" href="{% url 'retailer_order_detail' o.order_id %}">Settle Ledger</a>
+                                {% else %}
+                                    <span class="balance-settled">&#8377;0.00</span>
+                                {% endif %}
+                            {% endif %}
+                        </td>
                     </tr>
                     {% empty %}
                     <tr><td colspan="5" class="subtitle">You have not placed any orders yet.</td></tr>
@@ -100,7 +116,10 @@
                 <tbody>
                     {% for s in stores %}
                     <tr>
-                        <td><strong>{{ s.store_name }}</strong></td>
+                        <td>
+                            <strong>{{ s.store_name }}</strong><br>
+                            <span class="subtitle" style="font-size: 0.78rem;">{{ s.business_category|default:"General Wholesale" }}</span>
+                        </td>
                         <td>{% if s.city or s.state %}{{ s.city }}{% if s.city and s.state %}, {% endif %}{{ s.state }}{% else %}{{ s.pin_code }}{% endif %}</td>
                         <td>{{ s.stocks.count }}</td>
                         <td><a class="btn btn-secondary btn-sm" href="{% url 'shop_products' s.store_id %}">Open Shop</a></td>

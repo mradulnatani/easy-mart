@@ -19,6 +19,7 @@ from .models import Notification, Order, Paymentdetails, ProductAudit, ServiceAr
 from .permissions import IsRetailer, IsWholesaler
 from .qr import generate_qr_png, generate_qr_svg
 from .recommendations import get_retailer_recommendations
+from .search import apply_stock_filters_and_sort, parse_decimal_param, parse_int_param
 from .serializer import (
     CSVUploadSerializer,
     NotificationSerializer,
@@ -96,8 +97,14 @@ def availableproducts(request):
     store_id = request.GET.get('store_id')
     city = request.GET.get('city')
     state = request.GET.get('state')
-    category = request.GET.get('category')
-    q = request.GET.get('q')
+    category = (request.GET.get('category') or '').strip()
+    unit_type = (request.GET.get('unit_type') or '').strip()
+    min_price = parse_decimal_param(request.GET.get('min_price'))
+    max_price = parse_decimal_param(request.GET.get('max_price'))
+    max_moq = parse_int_param(request.GET.get('max_moq'))
+    in_stock_only = request.GET.get('in_stock') == '1'
+    sort = (request.GET.get('sort') or '').strip()
+    q = (request.GET.get('q') or '').strip()
 
     if store_id:
         products = products.filter(store__store_id=store_id)
@@ -109,14 +116,19 @@ def availableproducts(request):
         products = products.filter(
             Q(store__state__iexact=state) | Q(store__service_areas__state__iexact=state, store__service_areas__is_active=True)
         ).distinct()
-    if category:
-        products = products.filter(category__iexact=category)
-    if q:
-        products = products.filter(
-            Q(product_name__icontains=q) | Q(company_name__icontains=q) | Q(sku__icontains=q)
-        )
 
-    serializer = StockSerializer(products[:200], many=True)
+    filtered = apply_stock_filters_and_sort(
+        products,
+        q=q,
+        category=category,
+        unit_type=unit_type,
+        min_price=min_price,
+        max_price=max_price,
+        max_moq=max_moq,
+        in_stock_only=in_stock_only,
+        sort=sort,
+    )
+    serializer = StockSerializer(list(filtered[:200]), many=True)
     return Response(serializer.data, status=status.HTTP_200_OK)
 
 
@@ -312,6 +324,7 @@ class OrderListCreateAPIView(APIView):
                 contact_phone=data.get('contact_phone') or request.user.phone_number,
                 notes=data.get('notes', ''),
                 use_credit=data.get('use_credit', False),
+                transport_mode=data.get('transport_mode', ''),
             )
         except BusinessRuleError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)

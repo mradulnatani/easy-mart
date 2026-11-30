@@ -1,5 +1,6 @@
 import csv
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+import json
 import re
 
 from django.conf import settings
@@ -7,10 +8,12 @@ from django.contrib import messages
 from django.contrib.auth import authenticate, get_user_model
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Case, DecimalField, F, Q, Sum, Value, When
+from django.db.models import Case, Count, DecimalField, F, Q, Sum, Value, When
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
+from django.utils.dateparse import parse_date
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .auth import (
@@ -22,6 +25,7 @@ from .auth import (
     wholesaler_required,
 )
 from .models import (
+    TRADE_CATEGORY_SUGGESTIONS,
     Cart,
     CartItem,
     Notification,
@@ -32,19 +36,32 @@ from .models import (
     Shipment,
     Stock,
     StoreDetails,
+    normalize_category_list,
 )
 from .qr import generate_qr_png, generate_qr_svg
 from .recommendations import get_retailer_recommendations
+from .search import (
+    ORDER_SORT_CHOICES,
+    STOCK_SORT_CHOICES,
+    apply_stock_filters_and_sort,
+    filter_and_sort_orders,
+    fuzzy_filter_and_rank,
+    parse_decimal_param,
+    parse_int_param,
+)
 from .services import (
     BusinessRuleError,
     adjust_stock_quantity,
     apply_credit_to_order,
+    bulk_adjust_stock_quantities,
     confirm_order_delivery,
     create_orders_from_cart,
     ensure_default_store_for_wholesaler,
     import_stock_spreadsheet,
     notify_previous_customers_new_product,
+    recalculate_order_payments,
     record_payment,
+    resolve_delivery_option,
     update_order_status,
     verify_payment,
 )
@@ -55,6 +72,72 @@ User = get_user_model()
 def _safe_slug(name: str) -> str:
     slug = re.sub(r'[^a-zA-Z0-9]+', '-', (name or 'shop').lower()).strip('-')
     return slug or 'shop'
+
+
+def _resolve_trade_category(
+    data,
+    *,
+    primary_key: str = 'business_category',
+    custom_key: str = 'custom_business_category',
+    default: str = '',
+) -> str:
+    """Resolve preset or custom trade category input cleanly."""
+    selected = (data.get(primary_key) or '').strip()
+    custom = (data.get(custom_key) or '').strip()
+    if selected == '__custom__':
+        return (custom or default)[:80]
+    return (selected or custom or default)[:80]
+
+
+def _get_trade_category_choices() -> list[str]:
+    """Return preset categories merged with any custom categories registered across stores and inventory."""
+    store_vals = StoreDetails.objects.values_list('business_category', 'additional_categories')
+    stock_vals = Stock.objects.values_list('category', flat=True).distinct()
+    user_vals = User.objects.exclude(business_category='').values_list('business_category', flat=True).distinct()
+    extra = [v for pair in store_vals for v in pair if v] + list(stock_vals) + list(user_vals)
+    return normalize_category_list(*TRADE_CATEGORY_SUGGESTIONS, *extra)
+
+
+def _build_store_transport_options(store, city: str, state: str):
+    """Build per-vehicle delivery options and resolved rates for a store and destination."""
+    options = []
+    rate_map = {}
+    for mode_val, mode_label in ServiceArea.TransportModes.choices:
+        fee, est_days, _ = resolve_delivery_option(
+            store=store, city=city, state=state, transport_mode=mode_val
+        )
+        options.append({
+            'mode': mode_val,
+            'label': mode_label,
+            'delivery_fee': fee,
+            'estimated_days': est_days,
+        })
+        rate_map[mode_val] = {
+            'fee': f'{fee:.2f}',
+            'days': est_days,
+            'label': mode_label,
+        }
+
+    clean_city = (city or '').strip()
+    clean_state = (state or '').strip()
+    preferred_area = (
+        ServiceArea.objects.filter(
+            store=store, city__iexact=clean_city, state__iexact=clean_state, is_active=True
+        ).order_by('delivery_fee').first()
+        or (
+            ServiceArea.objects.filter(
+                store=store, state__iexact=clean_state, city='', is_active=True
+            ).order_by('delivery_fee').first()
+            if clean_state
+            else None
+        )
+        or ServiceArea.objects.filter(
+            store=store, city='', state='', is_active=True
+        ).order_by('delivery_fee').first()
+    )
+    default_mode = preferred_area.transport_mode if preferred_area else ServiceArea.TransportModes.TRUCK
+    default_entry = rate_map.get(default_mode) or rate_map[ServiceArea.TransportModes.TRUCK]
+    return options, rate_map, default_mode, Decimal(default_entry['fee']), default_entry['days']
 
 
 def _csv_safe(value) -> str:
@@ -115,12 +198,20 @@ def home_view(request):
 
     stores = StoreDetails.objects.prefetch_related('service_areas', 'stocks').order_by('-created_at')
     total_products = Stock.objects.filter(available_stock_count__gt=0).count()
+    total_retailers = User.objects.filter(role=User.Roles.RETAILER, is_active=True).count()
     total_cities = (
         ServiceArea.objects.filter(is_active=True)
         .values('city', 'state')
         .distinct()
         .count()
     )
+    store_cat_pairs = StoreDetails.objects.values_list('business_category', 'additional_categories')
+    active_categories = normalize_category_list(
+        *[val for pair in store_cat_pairs for val in pair if val],
+        *Stock.objects.values_list('category', flat=True).distinct(),
+    )
+    if not active_categories:
+        active_categories = list(TRADE_CATEGORY_SUGGESTIONS[:8])
     return render(
         request,
         'home.html',
@@ -128,7 +219,9 @@ def home_view(request):
             'stores': stores,
             'total_stores': stores.count(),
             'total_products': total_products,
+            'total_retailers': total_retailers,
             'total_cities': total_cities,
+            'active_categories': active_categories,
         },
     )
 
@@ -174,6 +267,7 @@ def register_view(request):
         confirm_password = request.POST.get('confirm_password', '')
         role = request.POST.get('role', User.Roles.RETAILER)
         business_name = request.POST.get('business_name', '').strip()
+        business_category = _resolve_trade_category(request.POST)
         gst_number = request.POST.get('gst_number', '').strip()
         phone_number = request.POST.get('phone_number', '').strip()
         shipping_address = request.POST.get('shipping_address', '').strip()
@@ -196,13 +290,22 @@ def register_view(request):
 
         if error:
             messages.error(request, error)
-            return render(request, 'auth/register.html', {'next': next_url, 'form_data': request.POST})
+            return render(
+                request,
+                'auth/register.html',
+                {
+                    'next': next_url,
+                    'form_data': request.POST,
+                    'trade_categories': _get_trade_category_choices(),
+                },
+            )
 
         user = User(
             username=username,
             email=email,
             role=role,
             business_name=business_name,
+            business_category=business_category,
             gst_number=gst_number,
             phone_number=phone_number,
             shipping_address=shipping_address,
@@ -223,7 +326,15 @@ def register_view(request):
 
     initial_role = request.GET.get('role', '').strip().upper()
     form_data = {'role': initial_role} if initial_role in User.Roles.values else {}
-    return render(request, 'auth/register.html', {'next': next_url, 'form_data': form_data})
+    return render(
+        request,
+        'auth/register.html',
+        {
+            'next': next_url,
+            'form_data': form_data,
+            'trade_categories': _get_trade_category_choices(),
+        },
+    )
 
 
 def logout_view(request):
@@ -244,6 +355,7 @@ def profile_view(request):
     if request.method == 'POST':
         user = request.user
         user.business_name = request.POST.get('business_name', '').strip()
+        user.business_category = request.POST.get('business_category', '').strip()[:80]
         user.gst_number = request.POST.get('gst_number', '').strip()
         user.phone_number = request.POST.get('phone_number', user.phone_number).strip()
         user.shipping_address = request.POST.get('shipping_address', user.shipping_address).strip()
@@ -254,7 +366,11 @@ def profile_view(request):
         user.save()
         messages.success(request, 'Profile updated.')
         return redirect('profile_page')
-    return render(request, 'auth/profile.html')
+    return render(
+        request,
+        'auth/profile.html',
+        {'trade_categories': _get_trade_category_choices()},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -267,19 +383,25 @@ def shop_products_view(request, store_id):
         StoreDetails.objects.select_related('owner').prefetch_related('service_areas'),
         store_id=store_id,
     )
-    products = Stock.objects.filter(store=store)
+    all_store_stocks = Stock.objects.filter(store=store).select_related('store')
     q = request.GET.get('q', '').strip()
     category = request.GET.get('category', '').strip()
+    unit_type = request.GET.get('unit_type', '').strip()
+    min_price = parse_decimal_param(request.GET.get('min_price'))
+    max_price = parse_decimal_param(request.GET.get('max_price'))
     in_stock_only = request.GET.get('in_stock') == '1'
+    sort = request.GET.get('sort', '').strip()
 
-    if q:
-        products = products.filter(
-            Q(product_name__icontains=q) | Q(company_name__icontains=q) | Q(sku__icontains=q)
-        )
-    if category:
-        products = products.filter(category__iexact=category)
-    if in_stock_only:
-        products = products.filter(available_stock_count__gt=0)
+    products = apply_stock_filters_and_sort(
+        all_store_stocks,
+        q=q,
+        category=category,
+        unit_type=unit_type,
+        min_price=min_price,
+        max_price=max_price,
+        in_stock_only=in_stock_only,
+        sort=sort,
+    )
 
     categories = (
         Stock.objects.filter(store=store)
@@ -287,6 +409,12 @@ def shop_products_view(request, store_id):
         .distinct()
         .order_by('category')
     )
+    search_suggestions = list(
+        dict.fromkeys(
+            v for pair in all_store_stocks.values_list('product_name', 'company_name', 'category')[:120]
+            for v in pair if v
+        )
+    )[:40]
     service_areas = store.service_areas.filter(is_active=True)
 
     return render(
@@ -296,10 +424,18 @@ def shop_products_view(request, store_id):
             'store': store,
             'products': products,
             'categories': categories,
+            'unit_types': Stock.UnitTypes.choices,
+            'sort_choices': STOCK_SORT_CHOICES,
             'service_areas': service_areas,
+            'search_suggestions': search_suggestions,
             'q': q,
             'selected_category': category,
+            'selected_unit': unit_type,
+            'min_price': request.GET.get('min_price', '').strip(),
+            'max_price': request.GET.get('max_price', '').strip(),
             'in_stock_only': in_stock_only,
+            'sort': sort,
+            'has_active_filters': any([q, category, unit_type, min_price is not None, max_price is not None, in_stock_only, sort]),
         },
     )
 
@@ -359,12 +495,21 @@ def wholesaler_stores_view(request):
             state = request.POST.get('state', '').strip()
             pin_code = request.POST.get('pin_code', '').strip()
             phone_number = request.POST.get('phone_number', '').strip()
+            business_category = _resolve_trade_category(
+                request.POST,
+                default=(getattr(request.user, 'business_category', '') or 'General Wholesale'),
+            )
+            additional_categories = ', '.join(
+                normalize_category_list(request.POST.get('additional_categories', ''))
+            )[:255]
 
             if not store_name or not store_address or not pin_code:
                 messages.error(request, 'Store name, address, and PIN code are required.')
             else:
                 StoreDetails.objects.create(
                     store_name=store_name,
+                    business_category=business_category,
+                    additional_categories=additional_categories,
                     store_address=store_address,
                     city=city,
                     state=state,
@@ -372,7 +517,20 @@ def wholesaler_stores_view(request):
                     phone_number=phone_number,
                     owner=request.user,
                 )
-                messages.success(request, f'Store "{store_name}" registered.')
+                messages.success(request, f'Store "{store_name}" registered under {business_category}.')
+            return redirect('wholesaler_stores')
+
+        if action == 'update_store_categories':
+            store = get_object_or_404(StoreDetails, store_id=request.POST.get('store_id'), owner=request.user)
+            primary_cat = _resolve_trade_category(request.POST, default=store.business_category or 'General Wholesale')
+            additional_cats = ', '.join(
+                c for c in normalize_category_list(request.POST.get('additional_categories', ''))
+                if c.lower() != primary_cat.lower()
+            )[:255]
+            store.business_category = primary_cat
+            store.additional_categories = additional_cats
+            store.save(update_fields=['business_category', 'additional_categories'])
+            messages.success(request, f'Updated trade categories for "{store.store_name}".')
             return redirect('wholesaler_stores')
 
         if action == 'add_service_area':
@@ -380,23 +538,34 @@ def wholesaler_stores_view(request):
             state = request.POST.get('state', '').strip()
             city = request.POST.get('city', '').strip()
             pin_code = request.POST.get('pin_code', '').strip()
-            estimated_days = int(request.POST.get('estimated_days') or 2)
-            delivery_fee = Decimal(request.POST.get('delivery_fee') or '0.00')
-            if not state or not city:
-                messages.error(request, 'State and City are required for a service area.')
-            else:
-                ServiceArea.objects.update_or_create(
-                    store=store,
-                    state=state,
-                    city=city,
-                    defaults={
-                        'pin_code': pin_code,
-                        'estimated_days': estimated_days,
-                        'delivery_fee': delivery_fee,
-                        'is_active': True,
-                    },
-                )
-                messages.success(request, f'Added delivery coverage for {city}, {state}.')
+            transport_mode = request.POST.get('transport_mode', ServiceArea.TransportModes.TRUCK).strip()
+            if transport_mode not in ServiceArea.TransportModes.values:
+                transport_mode = ServiceArea.TransportModes.TRUCK
+            try:
+                estimated_days = max(1, int(request.POST.get('estimated_days') or 2))
+                delivery_fee = Decimal(request.POST.get('delivery_fee') or '0.00')
+            except (ValueError, InvalidOperation):
+                messages.error(request, 'Please enter valid numbers for estimated days and delivery fee.')
+                return redirect('wholesaler_stores')
+            if delivery_fee < Decimal('0.00'):
+                messages.error(request, 'Delivery fee cannot be negative.')
+                return redirect('wholesaler_stores')
+
+            ServiceArea.objects.update_or_create(
+                store=store,
+                state=state,
+                city=city,
+                transport_mode=transport_mode,
+                defaults={
+                    'pin_code': pin_code,
+                    'estimated_days': estimated_days,
+                    'delivery_fee': delivery_fee,
+                    'is_active': True,
+                },
+            )
+            mode_label = dict(ServiceArea.TransportModes.choices).get(transport_mode, transport_mode)
+            scope = ', '.join(part for part in (city, state) if part) or 'All destinations (default rate)'
+            messages.success(request, f'Saved {mode_label} delivery rate for {scope}.')
             return redirect('wholesaler_stores')
 
         if action == 'toggle_service_area':
@@ -411,7 +580,15 @@ def wholesaler_stores_view(request):
         shop_url = request.build_absolute_uri(reverse('shop_products', kwargs={'store_id': s.store_id}))
         store_cards.append({'store': s, 'shop_url': shop_url})
 
-    return render(request, 'wholesaler/stores.html', {'store_cards': store_cards})
+    return render(
+        request,
+        'wholesaler/stores.html',
+        {
+            'store_cards': store_cards,
+            'transport_modes': ServiceArea.TransportModes.choices,
+            'trade_categories': _get_trade_category_choices(),
+        },
+    )
 
 
 @wholesaler_required
@@ -467,6 +644,7 @@ def wholesaler_inventory_view(request):
     stores = StoreDetails.objects.filter(owner=request.user)
     if request.method == 'POST':
         action = request.POST.get('action')
+        redirect_target = safe_redirect_url(request, request.POST.get('next', ''), fallback='') or 'wholesaler_inventory'
 
         if action == 'add_product':
             store = _resolve_wholesaler_store(request)
@@ -481,7 +659,7 @@ def wholesaler_inventory_view(request):
                 threshold = int(request.POST.get('low_stock_threshold') or 10)
             except Exception:
                 messages.error(request, 'Invalid numeric values provided.')
-                return redirect('wholesaler_inventory')
+                return redirect(redirect_target)
 
             product = Stock.objects.create(
                 store=store,
@@ -507,7 +685,7 @@ def wholesaler_inventory_view(request):
             )
             notify_previous_customers_new_product(store=store, products=[product])
             messages.success(request, f'Added "{product.product_name}".')
-            return redirect('wholesaler_inventory')
+            return redirect(redirect_target)
 
         if action == 'adjust_stock':
             product = get_object_or_404(Stock, pk=request.POST.get('product_id'), store__owner=request.user)
@@ -526,7 +704,29 @@ def wholesaler_inventory_view(request):
                 messages.success(request, f'Updated stock for {product.product_name} to {new_qty}.')
             except (ValueError, BusinessRuleError) as exc:
                 messages.error(request, str(exc))
-            return redirect('wholesaler_inventory')
+            return redirect(redirect_target)
+
+        if action == 'bulk_adjust_stock':
+            product_ids = request.POST.getlist('product_ids')
+            updates = []
+            try:
+                for raw_id in product_ids:
+                    pid = int(raw_id)
+                    raw_qty = request.POST.get(f'qty_{pid}')
+                    if raw_qty is None or raw_qty == '':
+                        continue
+                    new_qty = int(raw_qty)
+                    reason = request.POST.get(f'reason_{pid}', ProductAudit.ReasonClass.STOCK_RESTOCK)
+                    notes = request.POST.get(f'notes_{pid}', '').strip()
+                    updates.append((pid, new_qty, reason, notes))
+                updated_count = bulk_adjust_stock_quantities(updates=updates, user=request.user)
+                if updated_count:
+                    messages.success(request, f'Updated stock for {updated_count} product(s).')
+                else:
+                    messages.info(request, 'No stock quantities were changed.')
+            except (ValueError, BusinessRuleError) as exc:
+                messages.error(request, str(exc))
+            return redirect(redirect_target)
 
         if action in ('upload_csv', 'upload_spreadsheet'):
             store = _resolve_wholesaler_store(request)
@@ -537,27 +737,51 @@ def wholesaler_inventory_view(request):
             fname = upload_file.name.lower() if upload_file else ''
             if not upload_file or not (fname.endswith('.csv') or fname.endswith('.xlsx')):
                 messages.error(request, 'Please select a valid .csv or .xlsx Excel file.')
-                return redirect('wholesaler_inventory')
+                return redirect(redirect_target)
             try:
                 res = import_stock_spreadsheet(upload_file=upload_file, store=store, user=request.user)
                 messages.success(request, f"Spreadsheet imported: {res['created']} created, {res['updated']} updated.")
             except BusinessRuleError as exc:
                 messages.error(request, f'Spreadsheet import failed: {exc}')
-            return redirect('wholesaler_inventory')
+            return redirect(redirect_target)
 
-    stocks = Stock.objects.filter(store__owner=request.user).select_related('store')
+    all_stocks = Stock.objects.filter(store__owner=request.user).select_related('store')
     q = request.GET.get('q', '').strip()
     store_filter = request.GET.get('store_id', '').strip()
+    category = request.GET.get('category', '').strip()
+    unit_type = request.GET.get('unit_type', '').strip()
+    min_price = parse_decimal_param(request.GET.get('min_price'))
+    max_price = parse_decimal_param(request.GET.get('max_price'))
+    stock_state = request.GET.get('stock_state', '').strip()
     low_only = request.GET.get('low_only') == '1'
+    if not stock_state and low_only:
+        stock_state = 'low'
+    sort = request.GET.get('sort', '').strip()
 
-    if q:
-        stocks = stocks.filter(
-            Q(product_name__icontains=q) | Q(sku__icontains=q) | Q(company_name__icontains=q)
-        )
+    filtered_qs = all_stocks
     if store_filter:
-        stocks = stocks.filter(store__store_id=store_filter)
-    if low_only:
-        stocks = stocks.filter(available_stock_count__lte=F('low_stock_threshold'))
+        filtered_qs = filtered_qs.filter(store__store_id=store_filter)
+
+    stocks = apply_stock_filters_and_sort(
+        filtered_qs,
+        q=q,
+        category=category,
+        unit_type=unit_type,
+        min_price=min_price,
+        max_price=max_price,
+        low_only=low_only,
+        stock_state=stock_state,
+        sort=sort,
+    )
+    categories = (
+        all_stocks.values_list('category', flat=True).distinct().order_by('category')
+    )
+    search_suggestions = list(
+        dict.fromkeys(
+            v for pair in all_stocks.values_list('product_name', 'sku', 'company_name')[:120]
+            for v in pair if v
+        )
+    )[:40]
 
     return render(
         request,
@@ -565,7 +789,11 @@ def wholesaler_inventory_view(request):
         {
             'stores': stores,
             'stocks': stocks,
+            'categories': categories,
+            'category_suggestions': _get_trade_category_choices(),
             'unit_types': Stock.UnitTypes.choices,
+            'sort_choices': STOCK_SORT_CHOICES,
+            'search_suggestions': search_suggestions,
             'audit_reasons': [
                 (ProductAudit.ReasonClass.STOCK_RESTOCK, 'Stock Restock'),
                 (ProductAudit.ReasonClass.DISCREPANCY_CORRECTION, 'Discrepancy Correction'),
@@ -573,7 +801,14 @@ def wholesaler_inventory_view(request):
             ],
             'q': q,
             'store_filter': store_filter,
+            'category': category,
+            'selected_unit': unit_type,
+            'min_price': request.GET.get('min_price', '').strip(),
+            'max_price': request.GET.get('max_price', '').strip(),
+            'stock_state': stock_state,
             'low_only': low_only,
+            'sort': sort,
+            'has_active_filters': any([q, store_filter, category, unit_type, min_price is not None, max_price is not None, stock_state, low_only, sort]),
         },
     )
 
@@ -617,28 +852,51 @@ def wholesaler_audit_log_view(request):
 
 @wholesaler_required
 def wholesaler_orders_view(request):
-    orders = Order.objects.filter(store__owner=request.user).select_related('customer', 'store', 'shipment')
+    base_orders = (
+        Order.objects.filter(store__owner=request.user)
+        .select_related('customer', 'store', 'shipment')
+        .prefetch_related('items__product')
+    )
+    q = request.GET.get('q', '').strip()
+    queue = request.GET.get('queue', '').strip()
     status_filter = request.GET.get('status', '').strip()
     city_filter = request.GET.get('city', '').strip()
     payment_filter = request.GET.get('payment_status', '').strip()
+    min_total = parse_decimal_param(request.GET.get('min_total'))
+    max_total = parse_decimal_param(request.GET.get('max_total'))
+    sort = request.GET.get('sort', '').strip()
 
-    if status_filter:
-        orders = orders.filter(status=status_filter)
-    if city_filter:
-        orders = orders.filter(delivery_city__icontains=city_filter)
-    if payment_filter:
-        orders = orders.filter(payment_status=payment_filter)
+    orders, queue_tabs = filter_and_sort_orders(
+        base_orders,
+        role='WHOLESALER',
+        queue=queue,
+        q=q,
+        status=status_filter,
+        payment_status=payment_filter,
+        city=city_filter,
+        min_total=min_total,
+        max_total=max_total,
+        sort=sort,
+    )
 
     return render(
         request,
         'wholesaler/orders.html',
         {
             'orders': orders,
+            'queue_tabs': queue_tabs,
+            'queue': queue,
+            'q': q,
             'status_choices': Order.OrderStatus.choices,
             'payment_choices': Order.PaymentStatus.choices,
+            'sort_choices': ORDER_SORT_CHOICES,
             'status_filter': status_filter,
             'city_filter': city_filter,
             'payment_filter': payment_filter,
+            'min_total': request.GET.get('min_total', '').strip(),
+            'max_total': request.GET.get('max_total', '').strip(),
+            'sort': sort,
+            'has_active_filters': any([q, queue, status_filter, city_filter, payment_filter, min_total is not None, max_total is not None, sort]),
         },
     )
 
@@ -680,17 +938,61 @@ def wholesaler_order_detail_view(request, order_id):
             return redirect('wholesaler_order_detail', order_id=order.order_id)
 
         if action == 'update_shipment':
-            shipment.tracking_number = request.POST.get('tracking_number', '').strip()
-            shipment.transport_company = request.POST.get('transport_company', '').strip()
-            shipment.driver_name = request.POST.get('driver_name', '').strip()
-            shipment.driver_phone = request.POST.get('driver_phone', '').strip()
-            shipment.vehicle_number = request.POST.get('vehicle_number', '').strip()
-            shipment.current_city = request.POST.get('current_city', '').strip()
-            shipment.current_state = request.POST.get('current_state', '').strip()
-            est_date = request.POST.get('estimated_delivery_date', '').strip()
-            shipment.estimated_delivery_date = est_date or None
-            shipment.delivery_notes = request.POST.get('delivery_notes', '').strip()
-            shipment.save()
+            raw_est_date = request.POST.get('estimated_delivery_date', '').strip()
+            parsed_est_date = None
+            if raw_est_date:
+                parsed_est_date = parse_date(raw_est_date)
+                if parsed_est_date is None:
+                    messages.error(request, 'Please enter a valid estimated delivery date (YYYY-MM-DD).')
+                    return redirect('wholesaler_order_detail', order_id=order.order_id)
+                if parsed_est_date < timezone.localdate():
+                    messages.error(request, 'Estimated delivery date cannot be in the past.')
+                    return redirect('wholesaler_order_detail', order_id=order.order_id)
+
+            prev_mode = shipment.transport_mode
+            posted_mode = request.POST.get('transport_mode', '').strip()
+            if posted_mode:
+                if posted_mode not in ServiceArea.TransportModes.values:
+                    messages.error(request, 'Invalid transport vehicle mode selected.')
+                    return redirect('wholesaler_order_detail', order_id=order.order_id)
+                shipment.transport_mode = posted_mode
+
+            raw_delivery_fee = request.POST.get('delivery_fee', '').strip()
+            new_delivery_fee = None
+            if raw_delivery_fee:
+                try:
+                    new_delivery_fee = Decimal(raw_delivery_fee)
+                except InvalidOperation:
+                    messages.error(request, 'Please enter a valid delivery fee amount.')
+                    return redirect('wholesaler_order_detail', order_id=order.order_id)
+                if new_delivery_fee < Decimal('0.00'):
+                    messages.error(request, 'Delivery fee cannot be negative.')
+                    return redirect('wholesaler_order_detail', order_id=order.order_id)
+            elif posted_mode and posted_mode != prev_mode:
+                new_delivery_fee, _, _ = resolve_delivery_option(
+                    store=order.store,
+                    city=order.delivery_city,
+                    state=order.delivery_state,
+                    transport_mode=shipment.transport_mode,
+                )
+
+            with transaction.atomic():
+                shipment.tracking_number = request.POST.get('tracking_number', '').strip()
+                shipment.transport_company = request.POST.get('transport_company', '').strip()
+                shipment.driver_name = request.POST.get('driver_name', '').strip()
+                shipment.driver_phone = request.POST.get('driver_phone', '').strip()
+                shipment.vehicle_number = request.POST.get('vehicle_number', '').strip()
+                shipment.current_city = request.POST.get('current_city', '').strip()
+                shipment.current_state = request.POST.get('current_state', '').strip()
+                shipment.estimated_delivery_date = parsed_est_date
+                shipment.delivery_notes = request.POST.get('delivery_notes', '').strip()
+                shipment.save()
+
+                if new_delivery_fee is not None and new_delivery_fee != order.delivery_fee:
+                    order.delivery_fee = new_delivery_fee
+                    order.save(update_fields=['delivery_fee'])
+                    recalculate_order_payments(order)
+
             messages.success(request, 'Delivery & shipment details saved.')
             return redirect('wholesaler_order_detail', order_id=order.order_id)
 
@@ -726,13 +1028,19 @@ def wholesaler_order_detail_view(request, order_id):
         (val, label) for val, label in Order.OrderStatus.choices
         if val != Order.OrderStatus.COMPLETED
     ]
+    _, vehicle_rate_map, _, _, _ = _build_store_transport_options(
+        order.store, order.delivery_city, order.delivery_state
+    )
     return render(
         request,
         'wholesaler/order_detail.html',
         {
             'order': order,
             'shipment': shipment,
+            'today': timezone.localdate(),
             'status_choices': wholesaler_status_choices,
+            'transport_modes': ServiceArea.TransportModes.choices,
+            'vehicle_rates_json': json.dumps(vehicle_rate_map),
             'payment_methods': [
                 (val, label) for val, label in Paymentdetails.PaymentMethod.choices
                 if val != Paymentdetails.PaymentMethod.CREDIT
@@ -826,15 +1134,22 @@ def retailer_dashboard(request):
 
 @retailer_required
 def retailer_shops_view(request):
-    stores = StoreDetails.objects.select_related('owner').prefetch_related('service_areas', 'stocks').order_by('-created_at')
+    stores = (
+        StoreDetails.objects.select_related('owner')
+        .prefetch_related('service_areas', 'stocks')
+        .annotate(
+            product_cnt=Count('stocks', distinct=True),
+            in_stock_cnt=Count('stocks', filter=Q(stocks__available_stock_count__gt=0), distinct=True),
+        )
+        .order_by('-created_at')
+    )
     q = request.GET.get('q', '').strip()
     city = request.GET.get('city', '').strip()
     state = request.GET.get('state', '').strip()
+    category = request.GET.get('category', '').strip()
+    has_stock = request.GET.get('has_stock') == '1'
+    sort = request.GET.get('sort', '').strip()
 
-    if q:
-        stores = stores.filter(
-            Q(store_name__icontains=q) | Q(owner__business_name__icontains=q) | Q(owner__username__icontains=q)
-        )
     if city:
         stores = stores.filter(
             Q(city__icontains=city) | Q(service_areas__city__icontains=city, service_areas__is_active=True)
@@ -843,15 +1158,61 @@ def retailer_shops_view(request):
         stores = stores.filter(
             Q(state__icontains=state) | Q(service_areas__state__icontains=state, service_areas__is_active=True)
         ).distinct()
+    if category:
+        stores = stores.filter(
+            Q(business_category__icontains=category)
+            | Q(additional_categories__icontains=category)
+            | Q(stocks__category__icontains=category)
+        ).distinct()
+    if has_stock:
+        stores = stores.filter(in_stock_cnt__gt=0)
+
+    if sort == 'name_asc':
+        stores = stores.order_by('store_name')
+    elif sort == 'products_desc':
+        stores = stores.order_by('-product_cnt', 'store_name')
+    elif sort == 'newest':
+        stores = stores.order_by('-created_at')
+
+    if q:
+        stores = fuzzy_filter_and_rank(
+            stores,
+            q,
+            lambda s: [
+                s.store_name,
+                s.business_category,
+                s.additional_categories,
+                getattr(s.owner, 'display_name', ''),
+                getattr(s.owner, 'username', ''),
+                s.city,
+                s.state,
+                s.pin_code,
+                *[st.category for st in s.stocks.all()],
+                *[a.city for a in s.service_areas.all() if a.is_active],
+            ],
+            preserve_order=bool(sort),
+        )
+
+    store_cat_pairs = StoreDetails.objects.values_list('business_category', 'additional_categories')
+    shop_categories = normalize_category_list(
+        *[val for pair in store_cat_pairs for val in pair if val],
+        *Stock.objects.values_list('category', flat=True).distinct(),
+        *TRADE_CATEGORY_SUGGESTIONS,
+    )
 
     return render(
         request,
         'retailer/shops.html',
         {
             'stores': stores,
+            'categories': shop_categories,
             'q': q,
             'city': city,
             'state': state,
+            'category': category,
+            'has_stock': has_stock,
+            'sort': sort,
+            'has_active_filters': any([q, city, state, category, has_stock, sort]),
         },
     )
 
@@ -864,11 +1225,13 @@ def retailer_catalog_view(request):
     state = request.GET.get('state', '').strip()
     store_id = request.GET.get('store_id', '').strip()
     category = request.GET.get('category', '').strip()
+    unit_type = request.GET.get('unit_type', '').strip()
+    min_price = parse_decimal_param(request.GET.get('min_price'))
+    max_price = parse_decimal_param(request.GET.get('max_price'))
+    max_moq = parse_int_param(request.GET.get('max_moq'))
+    in_stock_only = request.GET.get('in_stock') == '1'
+    sort = request.GET.get('sort', '').strip()
 
-    if q:
-        products = products.filter(
-            Q(product_name__icontains=q) | Q(company_name__icontains=q) | Q(sku__icontains=q)
-        )
     if city:
         products = products.filter(
             Q(store__city__icontains=city)
@@ -881,14 +1244,33 @@ def retailer_catalog_view(request):
         ).distinct()
     if store_id:
         products = products.filter(store__store_id=store_id)
-    if category:
-        products = products.filter(category__iexact=category)
+
+    products = apply_stock_filters_and_sort(
+        products,
+        q=q,
+        category=category,
+        unit_type=unit_type,
+        min_price=min_price,
+        max_price=max_price,
+        max_moq=max_moq,
+        in_stock_only=in_stock_only,
+        sort=sort,
+    )
 
     stores = StoreDetails.objects.all().order_by('store_name')
     categories = Stock.objects.values_list('category', flat=True).distinct().order_by('category')
-    recommendations = []
-    if not any([q, city, state, store_id, category]):
-        recommendations = get_retailer_recommendations(request.user, limit=4)
+    search_suggestions = list(
+        dict.fromkeys(
+            v for pair in Stock.objects.values_list('product_name', 'company_name', 'category')[:120]
+            for v in pair if v
+        )
+    )[:40]
+    has_active_filters = any([
+        q, city, state, store_id, category, unit_type,
+        min_price is not None, max_price is not None, max_moq is not None,
+        in_stock_only, sort,
+    ])
+    recommendations = [] if has_active_filters else get_retailer_recommendations(request.user, limit=4)
 
     return render(
         request,
@@ -897,12 +1279,22 @@ def retailer_catalog_view(request):
             'products': products,
             'stores': stores,
             'categories': categories,
+            'unit_types': Stock.UnitTypes.choices,
+            'sort_choices': STOCK_SORT_CHOICES,
+            'search_suggestions': search_suggestions,
             'recommendations': recommendations,
             'q': q,
             'city': city,
             'state': state,
             'store_id': store_id,
             'category': category,
+            'selected_unit': unit_type,
+            'min_price': request.GET.get('min_price', '').strip(),
+            'max_price': request.GET.get('max_price', '').strip(),
+            'max_moq': request.GET.get('max_moq', '').strip(),
+            'in_stock_only': in_stock_only,
+            'sort': sort,
+            'has_active_filters': has_active_filters,
         },
     )
 
@@ -982,8 +1374,19 @@ def retailer_cart_view(request):
             item.delete()
             return redirect('retailer_cart')
 
+        if action == 'clear_cart':
+            cart.items.all().delete()
+            messages.info(request, 'Cart cleared.')
+            return redirect('retailer_cart')
+
         if action == 'checkout':
             use_credit = request.POST.get('payment_choice') == 'credit'
+            store_ids = cart.items.values_list('product__store_id', flat=True).distinct()
+            transport_modes_by_store = {
+                sid: request.POST.get(f'transport_mode_{sid}', '').strip()
+                for sid in store_ids
+                if request.POST.get(f'transport_mode_{sid}', '').strip()
+            }
             try:
                 orders = create_orders_from_cart(
                     retailer=request.user,
@@ -994,9 +1397,10 @@ def retailer_cart_view(request):
                     contact_phone=request.POST.get('contact_phone', request.user.phone_number).strip(),
                     notes=request.POST.get('notes', '').strip(),
                     use_credit=use_credit,
+                    transport_modes_by_store=transport_modes_by_store,
                 )
                 msg = (
-                    f'Placed {len(orders)} order(s) on credit (₹10,000 limit)!'
+                    f'Placed {len(orders)} order(s) on credit (balance allowed down to -₹{request.user.credit_limit})!'
                     if use_credit
                     else f'Placed {len(orders)} order(s) successfully!'
                 )
@@ -1008,23 +1412,114 @@ def retailer_cart_view(request):
                 messages.error(request, str(exc))
                 return redirect('retailer_cart')
 
-    items = cart.items.select_related('product', 'product__store')
-    return render(request, 'retailer/cart.html', {'cart': cart, 'items': items})
+    items = list(cart.items.select_related('product', 'product__store'))
+    grouped_map = {}
+    for ci in items:
+        store = ci.product.store
+        if store.id not in grouped_map:
+            options, rate_map, default_mode, default_fee, default_days = _build_store_transport_options(
+                store, request.user.city or '', request.user.state or ''
+            )
+            grouped_map[store.id] = {
+                'store': store,
+                'items': [],
+                'subtotal': Decimal('0.00'),
+                'gst_total': Decimal('0.00'),
+                'delivery_fee': default_fee,
+                'estimated_days': default_days,
+                'selected_transport_mode': default_mode,
+                'transport_options': options,
+                'rates_json': json.dumps(rate_map),
+            }
+        entry = grouped_map[store.id]
+        base_line = (ci.product.price * ci.quantity).quantize(Decimal('0.01'))
+        taxed_unit = (ci.product.price * (Decimal('1.00') + ci.product.gst_rate / Decimal('100.00'))).quantize(Decimal('0.01'))
+        taxed_line = (taxed_unit * ci.quantity).quantize(Decimal('0.01'))
+        gst_line = (taxed_line - base_line).quantize(Decimal('0.01'))
+        entry['items'].append({
+            'obj': ci,
+            'base_line': base_line,
+            'gst_line': gst_line,
+            'taxed_line': taxed_line,
+        })
+        entry['subtotal'] += base_line
+        entry['gst_total'] += gst_line
+
+    store_groups = list(grouped_map.values())
+    total_subtotal = Decimal('0.00')
+    total_gst = Decimal('0.00')
+    total_delivery = Decimal('0.00')
+    for g in store_groups:
+        g['grand_total'] = g['subtotal'] + g['gst_total'] + g['delivery_fee']
+        total_subtotal += g['subtotal']
+        total_gst += g['gst_total']
+        total_delivery += g['delivery_fee']
+
+    cart_summary = {
+        'items_count': sum(ci.quantity for ci in items),
+        'line_count': len(items),
+        'store_count': len(store_groups),
+        'subtotal': total_subtotal,
+        'gst_total': total_gst,
+        'delivery_total': total_delivery,
+        'grand_total': total_subtotal + total_gst + total_delivery,
+    }
+    return render(
+        request,
+        'retailer/cart.html',
+        {
+            'cart': cart,
+            'items': items,
+            'store_groups': store_groups,
+            'cart_summary': cart_summary,
+        },
+    )
 
 
 @retailer_required
 def retailer_orders_view(request):
-    orders = Order.objects.filter(customer=request.user).select_related('store', 'shipment')
+    base_orders = (
+        Order.objects.filter(customer=request.user)
+        .select_related('store', 'shipment')
+        .prefetch_related('items__product')
+    )
+    q = request.GET.get('q', '').strip()
+    queue = request.GET.get('queue', '').strip()
     status_filter = request.GET.get('status', '').strip()
-    if status_filter:
-        orders = orders.filter(status=status_filter)
+    payment_filter = request.GET.get('payment_status', '').strip()
+    min_total = parse_decimal_param(request.GET.get('min_total'))
+    max_total = parse_decimal_param(request.GET.get('max_total'))
+    sort = request.GET.get('sort', '').strip()
+
+    orders, queue_tabs = filter_and_sort_orders(
+        base_orders,
+        role='RETAILER',
+        queue=queue,
+        q=q,
+        status=status_filter,
+        payment_status=payment_filter,
+        min_total=min_total,
+        max_total=max_total,
+        sort=sort,
+    )
+
     return render(
         request,
         'retailer/orders.html',
         {
             'orders': orders,
+            'queue_tabs': queue_tabs,
+            'queue': queue,
+            'q': q,
             'status_choices': Order.OrderStatus.choices,
+            'payment_choices': Order.PaymentStatus.choices,
+            'sort_choices': ORDER_SORT_CHOICES,
             'status_filter': status_filter,
+            'payment_filter': payment_filter,
+            'min_total': request.GET.get('min_total', '').strip(),
+            'max_total': request.GET.get('max_total', '').strip(),
+            'sort': sort,
+            'has_active_filters': any([q, queue, status_filter, payment_filter, min_total is not None, max_total is not None, sort]),
         },
     )
 
@@ -1044,7 +1539,7 @@ def retailer_order_detail_view(request, order_id):
         if order.status in (Order.OrderStatus.COMPLETED, Order.OrderStatus.CANCELLED):
             if action == 'reorder':
                 pass
-            elif action == 'submit_payment' and order.can_manage_payments:
+            elif action in ('submit_payment', 'use_credit') and order.can_manage_payments:
                 pass
             else:
                 messages.error(request, 'Completed and cancelled orders are read-only.')
@@ -1095,7 +1590,7 @@ def retailer_order_detail_view(request, order_id):
         if action == 'use_credit':
             try:
                 apply_credit_to_order(order=order, retailer=request.user)
-                messages.success(request, f'Order #{order.short_id} deferred to your ₹10,000 credit limit.')
+                messages.success(request, f'Order #{order.short_id} added to your credit ledger (allowed down to -₹{request.user.credit_limit}).')
             except BusinessRuleError as exc:
                 messages.error(request, str(exc))
             return redirect('retailer_order_detail', order_id=order.order_id)
@@ -1105,7 +1600,7 @@ def retailer_order_detail_view(request, order_id):
             if payment_method == Paymentdetails.PaymentMethod.CREDIT:
                 try:
                     apply_credit_to_order(order=order, retailer=request.user)
-                    messages.success(request, f'Order #{order.short_id} deferred to your ₹10,000 credit limit.')
+                    messages.success(request, f'Order #{order.short_id} added to your credit ledger (allowed down to -₹{request.user.credit_limit}).')
                 except BusinessRuleError as exc:
                     messages.error(request, str(exc))
                 return redirect('retailer_order_detail', order_id=order.order_id)
@@ -1193,4 +1688,10 @@ def order_invoice_view(request, order_id):
     if order.customer != request.user and order.store.owner != request.user:
         messages.error(request, 'You are not authorized to view this invoice.')
         return redirect('home')
+    if order.customer == request.user and order.store.owner != request.user and not order.is_invoice_available_to_buyer:
+        messages.warning(
+            request,
+            'Your invoice will become available to view and download once the order is shipped.',
+        )
+        return redirect('retailer_order_detail', order_id=order.order_id)
     return render(request, 'orders/invoice.html', {'order': order})

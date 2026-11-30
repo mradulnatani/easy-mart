@@ -10,14 +10,41 @@
 </div>
 
 <div class="card" style="margin-bottom: 1rem;">
-    <form method="get" class="inline-form">
-        <select class="inline-input" name="status">
-            <option value="">All Statuses</option>
-            {% for val, label in status_choices %}
-                <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
+    <form method="get" data-auto-filter="true">
+        <input type="hidden" name="queue" value="{{ queue }}">
+        <div class="queue-bar" aria-label="Order queues">
+            {% for q_val, q_label, q_count in queue_tabs %}
+                <button type="button" class="queue-chip {% if queue == q_val %}active{% endif %}" data-queue="{{ q_val }}">
+                    {{ q_label }} <span class="queue-count">{{ q_count }}</span>
+                </button>
             {% endfor %}
-        </select>
-        <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+        </div>
+        <div class="inline-form">
+            <input class="inline-input" style="flex: 2; min-width: 210px;" type="search" name="q" value="{{ q }}" placeholder="Fuzzy search order #, shop, product, city, LR #...">
+            <select class="inline-input" name="status">
+                <option value="">All Statuses</option>
+                {% for val, label in status_choices %}
+                    <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <select class="inline-input" name="payment_status">
+                <option value="">All Payment Statuses</option>
+                {% for val, label in payment_choices %}
+                    <option value="{{ val }}" {% if payment_filter == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <input class="inline-input" type="number" step="0.01" min="0" name="min_total" value="{{ min_total }}" placeholder="Min &#8377;" style="width: 95px;">
+            <input class="inline-input" type="number" step="0.01" min="0" name="max_total" value="{{ max_total }}" placeholder="Max &#8377;" style="width: 95px;">
+            <select class="inline-input" name="sort">
+                {% for val, label in sort_choices %}
+                    <option value="{{ val }}" {% if sort == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <button type="submit" class="btn btn-secondary btn-sm">Apply</button>
+            {% if has_active_filters %}
+                <a class="btn btn-secondary btn-sm" href="{% url 'retailer_orders' %}">Clear</a>
+            {% endif %}
+        </div>
     </form>
 </div>
 
@@ -42,24 +69,31 @@
                     <td><strong>#{{ o.short_id }}</strong><br><span class="subtitle">{{ o.created_at|date:"d M Y" }}</span></td>
                     <td>{{ o.store.store_name }}</td>
                     <td>{{ o.delivery_city }}, {{ o.delivery_state }}</td>
-                    <td><span class="pill pill-blue">{{ o.get_status_display }}</span></td>
+                    <td><span class="pill {{ o.status_badge_class }}">{{ o.get_status_display }}</span></td>
                     <td>
                         {{ o.shipment.tracking_number|default:"Pending" }}<br>
                         <span class="subtitle">{{ o.shipment.estimated_delivery_date|default:"-" }}</span>
                     </td>
                     <td>
                         {% if o.status == 'CANCELLED' %}
-                            <span class="pill">Cancelled</span>
+                            <span class="pill status-cancelled">Cancelled</span>
                         {% else %}
                             <span class="pill {% if o.payment_status == 'PAID' %}pill-green{% elif o.payment_status == 'PARTIAL' %}pill-amber{% else %}pill-red{% endif %}">{{ o.get_payment_status_display }}</span>
                         {% endif %}
                     </td>
                     <td>
                         &#8377;{{ o.grand_total }}
-                        {% if o.status != 'CANCELLED' %}<br><span class="subtitle">Due: &#8377;{{ o.balance_due }}</span>{% endif %}
+                        {% if o.status != 'CANCELLED' %}
+                            <br>
+                            {% if o.has_unsettled_balance %}
+                                <span class="balance-negative">Due: -&#8377;{{ o.balance_due }}</span>
+                            {% else %}
+                                <span class="balance-settled">Due: &#8377;0.00</span>
+                            {% endif %}
+                        {% endif %}
                     </td>
                     <td>
-                        {% if o.has_unsettled_credit %}
+                        {% if o.has_unsettled_credit or o.status == 'COMPLETED' and o.has_unsettled_balance %}
                             <a class="btn btn-primary btn-sm" href="{% url 'retailer_order_detail' o.order_id %}">Settle Ledger</a>
                         {% elif o.status == 'COMPLETED' or o.status == 'CANCELLED' %}
                             <a class="btn btn-secondary btn-sm" href="{% url 'retailer_order_detail' o.order_id %}">View</a>

@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 import io
 import zipfile
@@ -6,6 +7,7 @@ from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -326,8 +328,10 @@ class EasyMartEndToEndTests(TestCase):
         self.assertContains(shops_resp, 'Parag Traders')
 
     def test_upi_only_proof_delivery_confirmation_credit_limit_and_notifications(self):
-        # Verify default ₹10,000 credit limit
+        # Verify default ₹10,000 credit allowance (-10,000.00 min balance, starts at 0.00)
         self.assertEqual(self.retailer.credit_limit, Decimal('10000.00'))
+        self.assertEqual(self.retailer.credit_balance, Decimal('0.00'))
+        self.assertEqual(self.retailer.min_credit_balance, Decimal('-10000.00'))
         self.assertEqual(self.retailer.available_credit, Decimal('10000.00'))
 
         # Create a second retailer who has NOT ordered from self.store
@@ -369,7 +373,19 @@ class EasyMartEndToEndTests(TestCase):
         self.assertNotContains(credit_detail, 'Submit Payment Details')
         self.retailer.refresh_from_db()
         self.assertEqual(self.retailer.credit_used, Decimal('8550.00'))
+        self.assertEqual(self.retailer.credit_balance, Decimal('-8550.00'))
         self.assertEqual(self.retailer.available_credit, Decimal('1450.00'))
+
+        # Negative balance is displayed in red (-₹8550.00) across retailer dashboard & payments ledger
+        self.assertContains(credit_detail, 'class="balance-negative"')
+        self.assertContains(credit_detail, '-&#8377;8550.00')
+        r_dash = self.client.get(reverse('retailer_dashboard'))
+        self.assertContains(r_dash, 'stat-card-debt')
+        self.assertContains(r_dash, 'balance-negative')
+        self.assertContains(r_dash, '-&#8377;8550.00')
+        r_pay = self.client.get(reverse('retailer_payments'))
+        self.assertContains(r_pay, '-&#8377;8550.00')
+        self.assertContains(r_pay, 'balance-negative')
 
         # Attempting another credit order exceeding remaining ₹1,450 fails cleanly
         self.client.post(
@@ -531,8 +547,11 @@ class EasyMartEndToEndTests(TestCase):
         # Retailer still sees "Settle Ledger" and Wholesaler still sees "Manage" (for payments only)
         r_orders = self.client.get(reverse('retailer_orders'))
         self.assertContains(r_orders, '>Settle Ledger<')
+        self.assertContains(r_orders, 'status-completed')
         r_detail = self.client.get(reverse('retailer_order_detail', kwargs={'order_id': order.order_id}))
         self.assertContains(r_detail, 'Settle Ledger')
+        self.assertContains(r_detail, 'status-delivered')
+        self.assertContains(r_detail, 'status-pending')
 
         self.client.get(reverse('logout_page'))
         self.client.post(
@@ -541,6 +560,7 @@ class EasyMartEndToEndTests(TestCase):
         )
         w_orders = self.client.get(reverse('wholesaler_orders'))
         self.assertContains(w_orders, '>Manage<')
+        self.assertContains(w_orders, 'status-completed')
         w_detail = self.client.get(reverse('wholesaler_order_detail', kwargs={'order_id': order.order_id}))
         self.assertContains(w_detail, f'Manage Order #{order.short_id}')
         self.assertNotContains(w_detail, 'Update Status')  # status & logistics stay locked
@@ -650,6 +670,10 @@ class EasyMartEndToEndTests(TestCase):
         root = self.client.get('/')
         self.assertEqual(root.status_code, 302)
 
+        # Vercel production host is permitted by ALLOWED_HOSTS
+        vercel_root = self.client.get('/', HTTP_HOST='easy-mart-beta.vercel.app')
+        self.assertEqual(vercel_root.status_code, 302)
+
         landing = self.client.get(reverse('home'))
         self.assertEqual(landing.status_code, 200)
         self.assertContains(landing, 'Create Free Account')
@@ -657,6 +681,13 @@ class EasyMartEndToEndTests(TestCase):
         self.assertContains(landing, reverse('login_page'))
         self.assertContains(landing, reverse('register_page'))
         self.assertContains(landing, self.store.store_name)
+        self.assertContains(landing, 'Active Retail Buyers')
+        self.assertContains(landing, 'easymart_theme_mode')
+        self.assertContains(landing, 'id="themeToggleBtn"')
+        self.assertContains(landing, 'id="mobileMenuBtn"')
+        self.assertContains(landing, 'id="backToTopBtn"')
+        self.assertContains(landing, 'hero-centered')
+        self.assertContains(landing, 'overview-band')
 
         # ?role=WHOLESALER pre-selects Wholesaler on the registration page
         reg_w = self.client.get(reverse('register_page') + '?role=WHOLESALER')
@@ -798,8 +829,9 @@ class EasyMartEndToEndTests(TestCase):
             {'username': 'retailer1', 'password': 'StrongPassword123!'},
         )
         r_cancelled_detail = self.client.get(reverse('retailer_order_detail', kwargs={'order_id': new_order_uuid}))
-        self.assertContains(r_cancelled_detail, 'Balance Due: <strong>&#8377;0.00</strong>')
+        self.assertContains(r_cancelled_detail, 'Balance Due: <strong class="balance-settled">&#8377;0.00</strong>')
         self.assertContains(r_cancelled_detail, 'No Due')
+        self.assertContains(r_cancelled_detail, 'status-cancelled')
 
     def test_security_hardening_and_duplicate_stock_merge(self):
         # 1. Open redirect protection ignores external ?next= URLs on login
@@ -899,3 +931,589 @@ class EasyMartEndToEndTests(TestCase):
         self.assertEqual(export_resp.status_code, 200)
         self.assertIn(b"'=CMD()", export_resp.content)
         self.assertIn(b"'+EvilCo", export_resp.content)
+
+    def test_completed_non_credit_order_with_due_shows_settle_ledger_until_paid(self):
+        # Retailer places a regular (non-credit) order
+        api = APIClient()
+        api.force_authenticate(user=self.retailer)
+        create_resp = api.post(
+            reverse('orders_api'),
+            {
+                'items': [{'product_id': self.stock.id, 'quantity': 2}],
+                'delivery_city': 'Pune',
+                'delivery_state': 'Maharashtra',
+            },
+            format='json',
+        )
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        order = Order.objects.get(order_id=create_resp.data[0]['order_id'])
+        self.assertFalse(order.is_credit_order)
+
+        # Wholesaler marks delivered, retailer confirms delivery -> COMPLETED while balance_due > 0
+        api.force_authenticate(user=self.wholesaler)
+        api.post(
+            reverse('order_status_api', kwargs={'order_id': order.order_id}),
+            {'status': Order.OrderStatus.DELIVERED},
+            format='json',
+        )
+        api.force_authenticate(user=self.retailer)
+        api.post(
+            reverse('order_confirm_delivery_api', kwargs={'order_id': order.order_id}),
+            {},
+            format='json',
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.OrderStatus.COMPLETED)
+        self.assertGreater(order.balance_due, Decimal('0.00'))
+
+        # Customer sees "Settle Ledger" across dashboard, orders, payments, and order detail
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+        for view_name in ('retailer_dashboard', 'retailer_orders', 'retailer_payments'):
+            resp = self.client.get(reverse(view_name))
+            self.assertContains(resp, '>Settle Ledger<')
+        detail_resp = self.client.get(reverse('retailer_order_detail', kwargs={'order_id': order.order_id}))
+        self.assertContains(detail_resp, 'Settle Ledger')
+
+        # Retailer submits full payment on completed order; wholesaler verifies -> becomes View-only
+        pay_post = self.client.post(
+            reverse('retailer_order_detail', kwargs={'order_id': order.order_id}),
+            {
+                'action': 'submit_payment',
+                'amount': str(order.balance_due),
+                'payment_method': Paymentdetails.PaymentMethod.CASH,
+            },
+            follow=True,
+        )
+        self.assertContains(pay_post, 'Payment submitted for wholesaler verification')
+        payment = Paymentdetails.objects.get(order=order)
+
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        w_orders = self.client.get(reverse('wholesaler_orders'))
+        self.assertContains(w_orders, '>Manage<')
+        self.client.post(
+            reverse('wholesaler_order_detail', kwargs={'order_id': order.order_id}),
+            {'action': 'verify_payment', 'payment_id': str(payment.payment_id), 'decision': 'approve'},
+        )
+        order.refresh_from_db()
+        self.assertTrue(order.is_fully_paid)
+
+        w_orders_done = self.client.get(reverse('wholesaler_orders'))
+        self.assertContains(w_orders_done, '>View<')
+        self.assertNotContains(w_orders_done, '>Manage<')
+
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+        r_orders_done = self.client.get(reverse('retailer_orders'))
+        self.assertContains(r_orders_done, '>View<')
+        self.assertNotContains(r_orders_done, '>Settle Ledger<')
+
+    def test_fuzzy_search_price_sort_order_queues_and_auto_filter_ui(self):
+        # Create additional stock for price-sort & unit/price-range filtering
+        pepper = Stock.objects.create(
+            store=self.store,
+            sku='PEP-1',
+            product_name='Black Peppercorns',
+            category='Spices',
+            price=Decimal('450.00'),
+            gst_rate=Decimal('12.00'),
+            capacity='1kg Pack',
+            unit_type=Stock.UnitTypes.PACK,
+            min_order_quantity=1,
+            company_name='SpiceCo',
+            available_stock_count=12,
+        )
+
+        # Log in as retailer and test typo-tolerant fuzzy catalog search ("Refind Suger" -> "Refined Sugar")
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+        fuzzy_resp = self.client.get(reverse('retailer_catalog'), {'q': 'Refind Suger'})
+        self.assertEqual(fuzzy_resp.status_code, 200)
+        self.assertContains(fuzzy_resp, 'data-auto-filter="true"')
+        self.assertContains(fuzzy_resp, 'Showing <strong>1</strong> product(s)')
+        fuzzy_grid = fuzzy_resp.content.decode('utf-8').split('<div class="grid grid-3">', 1)[1]
+        self.assertIn('Refined Sugar', fuzzy_grid)
+        self.assertNotIn('Black Peppercorns', fuzzy_grid)
+
+        # Test price range + price sort order on catalog and API
+        price_resp = self.client.get(
+            reverse('retailer_catalog'),
+            {'min_price': '400', 'max_price': '1900', 'sort': 'price_asc'},
+        )
+        self.assertEqual(price_resp.status_code, 200)
+        price_grid = price_resp.content.decode('utf-8').split('<div class="grid grid-3">', 1)[1]
+        self.assertIn('Black Peppercorns', price_grid)
+        self.assertIn('Sunflower Oil', price_grid)
+        self.assertNotIn('Refined Sugar', price_grid)
+        self.assertLess(price_grid.index('Black Peppercorns'), price_grid.index('Sunflower Oil'))
+
+        api = APIClient()
+        api_res = api.get(
+            reverse('available_stock'),
+            {'q': 'Pepprcrn', 'sort': 'price_asc'},
+        )
+        self.assertEqual(api_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(api_res.data[0]['id'], pepper.id)
+
+        # Create orders with different totals & test retailer/wholesaler queues + price sort
+        api.force_authenticate(user=self.retailer)
+        o1 = api.post(
+            reverse('orders_api'),
+            {'items': [{'product_id': pepper.id, 'quantity': 1}]},
+            format='json',
+        ).data[0]
+        o2 = api.post(
+            reverse('orders_api'),
+            {'items': [{'product_id': self.stock.id, 'quantity': 3}]},
+            format='json',
+        ).data[0]
+
+        r_sorted = self.client.get(reverse('retailer_orders'), {'queue': 'dues', 'sort': 'total_desc'})
+        self.assertEqual(r_sorted.status_code, 200)
+        self.assertContains(r_sorted, o2['order_id'][:8].upper())
+        self.assertContains(r_sorted, 'data-auto-filter="true"')
+        content = r_sorted.content.decode('utf-8')
+        self.assertLess(content.index(o2['order_id'][:8].upper()), content.index(o1['order_id'][:8].upper()))
+
+        # Wholesaler queue filtering ("pending_approval") and fuzzy search by order prefix
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        w_queue = self.client.get(
+            reverse('wholesaler_orders'),
+            {'queue': 'pending_approval', 'q': o1['order_id'][:6]},
+        )
+        self.assertEqual(w_queue.status_code, 200)
+        self.assertContains(w_queue, o1['order_id'][:8].upper())
+        self.assertContains(w_queue, 'Pending Approval')
+
+    def test_wholesaler_bulk_stock_update_and_filter_preservation(self):
+        p2 = Stock.objects.create(
+            store=self.store,
+            sku='RICE-25',
+            product_name='Sona Masoori Rice',
+            category='Grains',
+            price=Decimal('1350.00'),
+            capacity='25kg Bag',
+            company_name='GrainCo',
+            available_stock_count=10,
+        )
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        inv_url = reverse('wholesaler_inventory') + '?q=Rice'
+        bulk_resp = self.client.post(
+            reverse('wholesaler_inventory'),
+            {
+                'action': 'bulk_adjust_stock',
+                'next': inv_url,
+                'product_ids': [str(self.stock.id), str(p2.id)],
+                f'qty_{self.stock.id}': '45',
+                f'reason_{self.stock.id}': ProductAudit.ReasonClass.STOCK_RESTOCK,
+                f'qty_{p2.id}': '28',
+                f'reason_{p2.id}': ProductAudit.ReasonClass.STOCK_RESTOCK,
+            },
+        )
+        self.assertEqual(bulk_resp.status_code, 302)
+        self.assertEqual(bulk_resp['Location'], inv_url)
+        self.stock.refresh_from_db()
+        p2.refresh_from_db()
+        self.assertEqual(self.stock.available_stock_count, 45)
+        self.assertEqual(p2.available_stock_count, 28)
+        self.assertTrue(ProductAudit.objects.filter(product=self.stock, new_quantity=45).exists())
+        self.assertEqual(ProductAudit.objects.filter(product=self.stock).count(), 1)
+        self.assertTrue(ProductAudit.objects.filter(product=p2, new_quantity=28).exists())
+
+    def test_navbar_profile_avatar_menu_and_structured_cart_ui(self):
+        # Wholesaler sees top-right profile menu with initial avatar URL & fallback
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        w_dash = self.client.get(reverse('wholesaler_dashboard'))
+        self.assertEqual(w_dash.status_code, 200)
+        self.assertContains(w_dash, 'id="navProfileMenu"')
+        self.assertContains(w_dash, 'ui-avatars.com/api/?name=A')
+        self.assertContains(w_dash, 'Profile &amp; Business Details')
+
+        # Retailer sees cart icon button in navbar + grouped store cart summary
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+        self.client.post(
+            reverse('add_to_cart', kwargs={'product_id': self.stock.id}),
+            {'quantity': 2},
+        )
+        cart_resp = self.client.get(reverse('retailer_cart'))
+        self.assertEqual(cart_resp.status_code, 200)
+        self.assertContains(cart_resp, 'class="nav-cart-btn active"')
+        self.assertEqual(cart_resp.content.decode().count('class="nav-cart-btn'), 1)
+        self.assertContains(cart_resp, 'id="navProfileMenu"')
+        self.assertContains(cart_resp, 'Estimated GST')
+        self.assertContains(cart_resp, 'Estimated Payable Total')
+        self.assertContains(cart_resp, self.store.store_name)
+
+    def test_estimated_delivery_date_rejects_past_dates(self):
+        api = APIClient()
+        api.force_authenticate(user=self.retailer)
+        order_uuid = api.post(
+            reverse('orders_api'),
+            {'items': [{'product_id': self.stock.id, 'quantity': 2}]},
+            format='json',
+        ).data[0]['order_id']
+
+        past_date = (timezone.localdate() - timedelta(days=2)).isoformat()
+        future_date = (timezone.localdate() + timedelta(days=3)).isoformat()
+
+        # API rejects past estimated_delivery_date
+        api.force_authenticate(user=self.wholesaler)
+        bad_api = api.patch(
+            reverse('order_shipment_api', kwargs={'order_id': order_uuid}),
+            {'estimated_delivery_date': past_date},
+            format='json',
+        )
+        self.assertEqual(bad_api.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Web portal rejects past estimated_delivery_date and enforces min=today in HTML
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        detail_page = self.client.get(reverse('wholesaler_order_detail', kwargs={'order_id': order_uuid}))
+        self.assertContains(detail_page, f'min="{timezone.localdate().isoformat()}"')
+
+        bad_web = self.client.post(
+            reverse('wholesaler_order_detail', kwargs={'order_id': order_uuid}),
+            {'action': 'update_shipment', 'estimated_delivery_date': past_date},
+            follow=True,
+        )
+        self.assertContains(bad_web, 'Estimated delivery date cannot be in the past.')
+
+        good_web = self.client.post(
+            reverse('wholesaler_order_detail', kwargs={'order_id': order_uuid}),
+            {'action': 'update_shipment', 'estimated_delivery_date': future_date},
+            follow=True,
+        )
+        self.assertContains(good_web, 'Delivery &amp; shipment details saved.')
+        order = Order.objects.get(order_id=order_uuid)
+        self.assertEqual(order.shipment.estimated_delivery_date.isoformat(), future_date)
+
+    def test_delivery_pricing_by_transport_vehicle_and_destination(self):
+        # Configure multiple transport vehicle rates for self.store:
+        # - Pune Truck already exists at ₹150.00 from setUp
+        # - Pune Bus Parcel at ₹320.00
+        # - Store-wide Train Parcel (no city/state) at ₹450.00 for far-away destinations
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        self.client.post(
+            reverse('wholesaler_stores'),
+            {
+                'action': 'add_service_area',
+                'store_id': str(self.store.store_id),
+                'transport_mode': ServiceArea.TransportModes.BUS,
+                'state': 'Maharashtra',
+                'city': 'Pune',
+                'estimated_days': '1',
+                'delivery_fee': '320.00',
+            },
+        )
+        self.client.post(
+            reverse('wholesaler_stores'),
+            {
+                'action': 'add_service_area',
+                'store_id': str(self.store.store_id),
+                'transport_mode': ServiceArea.TransportModes.TRAIN,
+                'state': '',
+                'city': '',
+                'estimated_days': '4',
+                'delivery_fee': '450.00',
+            },
+        )
+        self.assertTrue(
+            ServiceArea.objects.filter(
+                store=self.store, city='Pune', transport_mode=ServiceArea.TransportModes.BUS, delivery_fee=Decimal('320.00')
+            ).exists()
+        )
+        self.assertTrue(
+            ServiceArea.objects.filter(
+                store=self.store, city='', state='', transport_mode=ServiceArea.TransportModes.TRAIN, delivery_fee=Decimal('450.00')
+            ).exists()
+        )
+
+        # Retailer places an order via cart selecting Bus Parcel for Pune
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+        self.client.post(
+            reverse('add_to_cart', kwargs={'product_id': self.stock.id}),
+            {'quantity': 2},
+        )
+        cart_resp = self.client.get(reverse('retailer_cart'))
+        self.assertContains(cart_resp, 'Bus Parcel / Travels')
+        self.assertContains(cart_resp, 'Train / Rail Parcel')
+
+        self.client.post(
+            reverse('retailer_cart'),
+            {
+                'action': 'checkout',
+                'delivery_address': 'Shop 9, MG Road',
+                'delivery_city': 'Pune',
+                'delivery_state': 'Maharashtra',
+                'delivery_pincode': '411001',
+                'contact_phone': '9000000002',
+                f'transport_mode_{self.store.id}': ServiceArea.TransportModes.BUS,
+            },
+        )
+        bus_order = Order.objects.filter(customer=self.retailer).order_by('-created_at').first()
+        self.assertEqual(bus_order.delivery_fee, Decimal('320.00'))
+        self.assertEqual(bus_order.shipment.transport_mode, ServiceArea.TransportModes.BUS)
+        r_detail = self.client.get(reverse('retailer_order_detail', kwargs={'order_id': bus_order.order_id}))
+        self.assertContains(r_detail, 'Bus Parcel / Travels')
+
+        # API order for a far-away city (Delhi) via Train falls back to store-wide Train rate (₹450.00)
+        api = APIClient()
+        api.force_authenticate(user=self.retailer)
+        train_resp = api.post(
+            reverse('orders_api'),
+            {
+                'items': [{'product_id': self.stock.id, 'quantity': 2}],
+                'delivery_city': 'New Delhi',
+                'delivery_state': 'Delhi',
+                'transport_mode': ServiceArea.TransportModes.TRAIN,
+            },
+            format='json',
+        )
+        self.assertEqual(train_resp.status_code, status.HTTP_201_CREATED)
+        train_order = Order.objects.get(order_id=train_resp.data[0]['order_id'])
+        self.assertEqual(train_order.delivery_fee, Decimal('450.00'))
+        self.assertEqual(train_order.shipment.transport_mode, ServiceArea.TransportModes.TRAIN)
+
+        # Wholesaler switches delivery vehicle on order and recalculates order grand_total & balance_due
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'wholesaler1', 'password': 'StrongPassword123!'},
+        )
+        expected_new_total = (bus_order.total_price + Decimal('450.00')).quantize(Decimal('0.01'))
+        self.client.post(
+            reverse('wholesaler_order_detail', kwargs={'order_id': bus_order.order_id}),
+            {
+                'action': 'update_shipment',
+                'transport_mode': ServiceArea.TransportModes.TRAIN,
+                'delivery_fee': '450.00',
+            },
+            follow=True,
+        )
+        bus_order.refresh_from_db()
+        self.assertEqual(bus_order.shipment.transport_mode, ServiceArea.TransportModes.TRAIN)
+        self.assertEqual(bus_order.delivery_fee, Decimal('450.00'))
+        self.assertEqual(bus_order.grand_total, expected_new_total)
+        self.assertEqual(bus_order.balance_due, expected_new_total)
+
+    def test_multi_category_wholesaler_and_retailer_onboarding_and_filtering(self):
+        # 1. Wholesaler registers with a custom trade category (e.g., Solar & Inverters)
+        reg_w = self.client.post(
+            reverse('register_page'),
+            {
+                'username': 'solar_wholesaler',
+                'email': 'solar@example.com',
+                'password': 'StrongPassword123!',
+                'confirm_password': 'StrongPassword123!',
+                'role': 'WHOLESALER',
+                'business_name': 'SunPower Wholesale Depot',
+                'business_category': '__custom__',
+                'custom_business_category': 'Solar & Inverters',
+                'phone_number': '9111222333',
+                'shipping_address': 'Plot 12, Industrial Area',
+                'city': 'Jaipur',
+                'state': 'Rajasthan',
+                'pin_code': '302001',
+            },
+            follow=True,
+        )
+        self.assertEqual(reg_w.status_code, 200)
+        solar_store = StoreDetails.objects.get(owner__username='solar_wholesaler')
+        self.assertEqual(solar_store.business_category, 'Solar & Inverters')
+
+        # Wholesaler can also create/update a multi-category hardware + electrical store
+        self.client.post(
+            reverse('wholesaler_stores'),
+            {
+                'action': 'update_store_categories',
+                'store_id': str(solar_store.store_id),
+                'business_category': 'Electrical & Electronics',
+                'additional_categories': 'Solar & Inverters, Hardware & Building Materials',
+            },
+            follow=True,
+        )
+        solar_store.refresh_from_db()
+        self.assertEqual(solar_store.business_category, 'Electrical & Electronics')
+        self.assertIn('Hardware & Building Materials', solar_store.all_categories)
+
+        # Wholesaler creates a Plastics store too so multiple distinct verticals exist
+        self.client.post(
+            reverse('wholesaler_stores'),
+            {
+                'action': 'create_store',
+                'store_name': 'Metro Plastic Depot',
+                'business_category': 'Plastic & Polymer Goods',
+                'additional_categories': 'Packaging & Paper Products',
+                'store_address': '10 Market Yard',
+                'city': 'Surat',
+                'state': 'Gujarat',
+                'pin_code': '395003',
+            },
+            follow=True,
+        )
+        plastic_store = StoreDetails.objects.get(store_name='Metro Plastic Depot')
+        self.assertEqual(plastic_store.business_category, 'Plastic & Polymer Goods')
+
+        # 2. Retailer joins with a preset trade category (Hardware & Building Materials)
+        self.client.get(reverse('logout_page'))
+        self.client.post(
+            reverse('register_page'),
+            {
+                'username': 'hw_retailer',
+                'email': 'hw@example.com',
+                'password': 'StrongPassword123!',
+                'confirm_password': 'StrongPassword123!',
+                'role': 'RETAILER',
+                'business_name': 'Apex Hardware Mart',
+                'business_category': 'Hardware & Building Materials',
+                'phone_number': '9222333444',
+                'shipping_address': 'Shop 5, Station Road',
+                'city': 'Jaipur',
+                'state': 'Rajasthan',
+                'pin_code': '302006',
+            },
+            follow=True,
+        )
+
+        # Retailer filters registered shops by trade category and fuzzy category search
+        hw_shops = self.client.get(reverse('retailer_shops'), {'category': 'Hardware & Building Materials'})
+        self.assertContains(hw_shops, 'SunPower Wholesale Depot')
+        self.assertNotContains(hw_shops, 'Metro Plastic Depot')
+
+        plastic_shops = self.client.get(reverse('retailer_shops'), {'q': 'Plastic'})
+        self.assertContains(plastic_shops, 'Metro Plastic Depot')
+        self.assertNotContains(plastic_shops, 'SunPower Wholesale Depot')
+
+        # 3. API profile exposes custom business_category and store serializer exposes all_categories
+        api = APIClient()
+        solar_user = User.objects.get(username='solar_wholesaler')
+        api.force_authenticate(user=solar_user)
+        profile_resp = api.get(reverse('profile'))
+        self.assertEqual(profile_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(profile_resp.data['business_category'], 'Solar & Inverters')
+        stores_resp = api.get(reverse('register_store'))
+        self.assertEqual(stores_resp.status_code, status.HTTP_200_OK)
+        solar_payload = next(item for item in stores_resp.data if item['store_name'] == 'SunPower Wholesale Depot')
+        self.assertIn('Electrical & Electronics', solar_payload['all_categories'])
+
+    def test_buyer_invoice_hidden_until_shipped(self):
+        api = APIClient()
+        api.force_authenticate(user=self.retailer)
+        order_uuid = api.post(
+            reverse('orders_api'),
+            {'items': [{'product_id': self.stock.id, 'quantity': 2}]},
+            format='json',
+        ).data[0]['order_id']
+
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+
+        # PENDING, CONFIRMED, and PACKED orders hide Download/View Invoice and block direct invoice access
+        for pre_ship_status in (
+            Order.OrderStatus.PENDING,
+            Order.OrderStatus.CONFIRMED,
+            Order.OrderStatus.PACKED,
+        ):
+            if pre_ship_status != Order.OrderStatus.PENDING:
+                api.force_authenticate(user=self.wholesaler)
+                api.post(
+                    reverse('order_status_api', kwargs={'order_id': order_uuid}),
+                    {'status': pre_ship_status},
+                    format='json',
+                )
+            detail = self.client.get(reverse('retailer_order_detail', kwargs={'order_id': order_uuid}))
+            self.assertNotContains(detail, 'Download / View Invoice')
+            self.assertContains(detail, 'Invoice Available After Shipping')
+
+            inv_blocked = self.client.get(reverse('order_invoice', kwargs={'order_id': order_uuid}))
+            self.assertEqual(inv_blocked.status_code, 302)
+            inv_follow = self.client.get(reverse('order_invoice', kwargs={'order_id': order_uuid}), follow=True)
+            self.assertContains(inv_follow, 'once the order is shipped')
+
+        # Once status reaches SHIPPED, buyer sees the Invoice button and can open/download it
+        api.force_authenticate(user=self.wholesaler)
+        api.post(
+            reverse('order_status_api', kwargs={'order_id': order_uuid}),
+            {'status': Order.OrderStatus.SHIPPED},
+            format='json',
+        )
+        detail_shipped = self.client.get(reverse('retailer_order_detail', kwargs={'order_id': order_uuid}))
+        self.assertContains(detail_shipped, 'Download / View Invoice')
+        inv_ok = self.client.get(reverse('order_invoice', kwargs={'order_id': order_uuid}))
+        self.assertEqual(inv_ok.status_code, 200)
+        self.assertContains(inv_ok, 'Download / Print PDF')
+
+    def test_english_hindi_language_toggle_and_json_bundle(self):
+        import json
+        from django.conf import settings
+
+        # JSON dictionary exists, is valid JSON, and covers both exact strings and dynamic patterns
+        hi_path = settings.BASE_DIR / 'static' / 'i18n' / 'hi.json'
+        self.assertTrue(hi_path.exists())
+        hi_dict = json.loads(hi_path.read_text(encoding='utf-8'))
+        for key in ('Dashboard', 'Orders', 'Cart', 'Sign In', 'Credit Ledger Balance', 'Download / View Invoice', 'Profile updated.', 'Cart cleared.'):
+            self.assertIn(key, hi_dict['exact'])
+            self.assertTrue(hi_dict['exact'][key])
+        self.assertIn('City', hi_dict['placeholders'])
+        self.assertGreater(len(hi_dict['patterns']), 10)
+        import re
+        for sample in (
+            'Welcome back, City Mart Retail.',
+            'Added 3 x Refined Sugar to cart.',
+            'Placed 1 order(s) successfully!',
+            'Delivery confirmed! Order #ABC12345 is now Completed.',
+        ):
+            self.assertTrue(
+                any(re.search(pat, sample) for pat, _ in hi_dict['patterns']),
+                f'Missing alert pattern coverage for: {sample}',
+            )
+
+        # Public landing and authenticated portals expose the EN | हिं toggle + i18n assets
+        landing = self.client.get(reverse('home'))
+        self.assertContains(landing, 'id="langToggleBtn"')
+        self.assertContains(landing, 'static/i18n/hi.json')
+        self.assertContains(landing, 'static/js/i18n.js')
+        self.assertContains(landing, 'easymart_lang')
+
+        self.client.post(
+            reverse('login_page'),
+            {'username': 'retailer1', 'password': 'StrongPassword123!'},
+        )
+        r_dash = self.client.get(reverse('retailer_dashboard'))
+        self.assertContains(r_dash, 'id="langToggleBtn"')

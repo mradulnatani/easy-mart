@@ -40,7 +40,10 @@
                 </div>
                 <div class="form-group">
                     <label>Category *</label>
-                    <input type="text" name="category" placeholder="Groceries" required>
+                    <input type="text" name="category" list="productCategorySuggestions" placeholder="e.g., Plastic Goods, Groceries, Hardware..." required>
+                    <datalist id="productCategorySuggestions">
+                        {% for cat in category_suggestions %}<option value="{{ cat }}">{% endfor %}
+                    </datalist>
                 </div>
                 <div class="form-group">
                     <label>Brand / Company *</label>
@@ -104,73 +107,165 @@
 </div>
 
 <div class="card" style="margin-bottom: 1rem;">
-    <form method="get" class="inline-form">
-        <input class="inline-input" style="flex: 1; min-width: 180px;" type="text" name="q" value="{{ q }}" placeholder="Search product, SKU, or brand...">
+    <form method="get" class="inline-form" data-auto-filter="true">
+        <input class="inline-input" style="flex: 2; min-width: 200px;" type="search" name="q" list="inventorySuggestions" value="{{ q }}" placeholder="Fuzzy search product, SKU, brand, or category...">
+        <datalist id="inventorySuggestions">
+            {% for sug in search_suggestions %}<option value="{{ sug }}">{% endfor %}
+        </datalist>
         <select class="inline-input" name="store_id">
             <option value="">All Stores</option>
             {% for s in stores %}
                 <option value="{{ s.store_id }}" {% if store_filter == s.store_id|stringformat:'s' %}selected{% endif %}>{{ s.store_name }}</option>
             {% endfor %}
         </select>
-        <label style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.88rem;">
-            <input type="checkbox" name="low_only" value="1" {% if low_only %}checked{% endif %} style="width: auto;">
-            Low Stock Only
-        </label>
-        <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+        <select class="inline-input" name="category">
+            <option value="">All Categories</option>
+            {% for cat in categories %}
+                <option value="{{ cat }}" {% if category == cat %}selected{% endif %}>{{ cat }}</option>
+            {% endfor %}
+        </select>
+        <select class="inline-input" name="unit_type">
+            <option value="">All Units</option>
+            {% for val, label in unit_types %}
+                <option value="{{ val }}" {% if selected_unit == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+        </select>
+        <select class="inline-input" name="stock_state">
+            <option value="">All Stock States</option>
+            <option value="in_stock" {% if stock_state == 'in_stock' %}selected{% endif %}>In Stock</option>
+            <option value="low" {% if stock_state == 'low' %}selected{% endif %}>Low Stock Alert</option>
+            <option value="out" {% if stock_state == 'out' %}selected{% endif %}>Out of Stock (0)</option>
+        </select>
+        <input class="inline-input" type="number" step="0.01" min="0" name="min_price" value="{{ min_price }}" placeholder="Min &#8377;" style="width: 95px;">
+        <input class="inline-input" type="number" step="0.01" min="0" name="max_price" value="{{ max_price }}" placeholder="Max &#8377;" style="width: 95px;">
+        <select class="inline-input" name="sort">
+            {% for val, label in sort_choices %}
+                <option value="{{ val }}" {% if sort == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-secondary btn-sm">Apply</button>
+        {% if has_active_filters %}
+            <a class="btn btn-secondary btn-sm" href="{% url 'wholesaler_inventory' %}">Clear</a>
+        {% endif %}
     </form>
 </div>
 
 <div class="card">
-    <div class="table-wrap">
-        <table>
-            <thead>
-                <tr>
-                    <th>SKU / Product</th>
-                    <th>Store</th>
-                    <th>Price</th>
-                    <th>Stock</th>
-                    <th>Quick Stock Adjustment</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for item in stocks %}
-                <tr>
-                    <td>
-                        <strong>{{ item.product_name }}</strong><br>
-                        <span class="subtitle">{{ item.sku }} | {{ item.company_name }} | {{ item.capacity }} | MOQ {{ item.min_order_quantity }} {{ item.get_unit_type_display }}</span>
-                    </td>
-                    <td>{{ item.store.store_name }}</td>
-                    <td>&#8377;{{ item.price }} (+{{ item.gst_rate }}%)</td>
-                    <td>
-                        {% if item.available_stock_count == 0 %}
-                            <span class="pill pill-red">Out (0)</span>
-                        {% elif item.is_low_stock %}
-                            <span class="pill pill-amber">Low ({{ item.available_stock_count }})</span>
-                        {% else %}
-                            <span class="pill pill-green">{{ item.available_stock_count }}</span>
-                        {% endif %}
-                    </td>
-                    <td>
-                        <form method="post" class="inline-form">
-                            {% csrf_token %}
-                            <input type="hidden" name="action" value="adjust_stock">
-                            <input type="hidden" name="product_id" value="{{ item.id }}">
-                            <input class="inline-input" type="number" name="new_quantity" min="0" value="{{ item.available_stock_count }}" style="width: 85px;">
-                            <select class="inline-input" name="reason">
-                                {% for val, label in audit_reasons %}
-                                    <option value="{{ val }}">{{ label }}</option>
-                                {% endfor %}
-                            </select>
-                            <input class="inline-input" type="text" name="notes" placeholder="Note (optional)" style="width: 120px;">
-                            <button type="submit" class="btn btn-primary btn-sm">Save</button>
-                        </form>
-                    </td>
-                </tr>
-                {% empty %}
-                <tr><td colspan="5" class="subtitle">No inventory items found.</td></tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
+    <form id="bulkStockForm" method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="bulk_adjust_stock">
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.85rem;">
+            <div>
+                <h2 style="margin: 0;">Current Inventory ({{ stocks|length }})</h2>
+                <span class="subtitle" id="bulkEditStatus">Edit one or multiple product stock quantities below and save them together in one click.</span>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" id="topBulkSaveBtn">Update Modified Stock (<span class="modified-count">0</span>)</button>
+        </div>
+
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>SKU / Product</th>
+                        <th>Store</th>
+                        <th>Price</th>
+                        <th>Stock</th>
+                        <th>Quick Stock Adjustment</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for item in stocks %}
+                    <tr class="stock-row" data-product-id="{{ item.id }}">
+                        <td>
+                            <input type="hidden" name="product_ids" value="{{ item.id }}">
+                            <strong>{{ item.product_name }}</strong>
+                            <span class="pill pill-amber modified-pill" style="display: none; margin-left: 0.35rem;">Edited</span><br>
+                            <span class="subtitle">{{ item.sku }} | {{ item.company_name }} | {{ item.capacity }} | MOQ {{ item.min_order_quantity }} {{ item.get_unit_type_display }}</span>
+                        </td>
+                        <td>{{ item.store.store_name }}</td>
+                        <td>&#8377;{{ item.price }} (+{{ item.gst_rate }}%)</td>
+                        <td>
+                            {% if item.available_stock_count == 0 %}
+                                <span class="pill pill-red">Out (0)</span>
+                            {% elif item.is_low_stock %}
+                                <span class="pill pill-amber">Low ({{ item.available_stock_count }})</span>
+                            {% else %}
+                                <span class="pill pill-green">{{ item.available_stock_count }}</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <div class="inline-form">
+                                <input class="inline-input stock-qty-input" type="number" name="qty_{{ item.id }}" min="0" value="{{ item.available_stock_count }}" data-orig="{{ item.available_stock_count }}" style="width: 85px;">
+                                <select class="inline-input" name="reason_{{ item.id }}">
+                                    {% for val, label in audit_reasons %}
+                                        <option value="{{ val }}">{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                                <input class="inline-input" type="text" name="notes_{{ item.id }}" placeholder="Note (optional)" style="width: 120px;">
+                                <button type="submit" class="btn btn-primary btn-sm">Save</button>
+                            </div>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="5" class="subtitle">No inventory items found.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if stocks %}
+        <div class="bulk-save-bar" id="bulkSaveBar">
+            <span><strong class="modified-count">0</strong> product(s) modified &mdash; clicking Save or Update saves all edited rows at once.</span>
+            <button type="submit" class="btn btn-primary btn-sm">Update All Modified (<span class="modified-count">0</span>)</button>
+        </div>
+        {% endif %}
+    </form>
 </div>
+
+<script>
+(function () {
+    var SCROLL_KEY = 'easymart_inventory_scroll';
+    var form = document.getElementById('bulkStockForm');
+    if (!form) return;
+
+    try {
+        var savedY = sessionStorage.getItem(SCROLL_KEY);
+        if (savedY !== null) {
+            sessionStorage.removeItem(SCROLL_KEY);
+            window.scrollTo(0, parseInt(savedY, 10) || 0);
+        }
+    } catch (e) {}
+
+    var qtyInputs = form.querySelectorAll('.stock-qty-input');
+    var countEls = form.querySelectorAll('.modified-count');
+
+    function refreshModifiedState() {
+        var modified = 0;
+        qtyInputs.forEach(function (inp) {
+            var row = inp.closest('tr.stock-row');
+            var pill = row ? row.querySelector('.modified-pill') : null;
+            var changed = String(inp.value) !== String(inp.getAttribute('data-orig'));
+            if (changed) modified += 1;
+            if (row) row.classList.toggle('stock-row-modified', changed);
+            if (pill) pill.style.display = changed ? 'inline-block' : 'none';
+        });
+        countEls.forEach(function (el) { el.textContent = String(modified); });
+    }
+
+    qtyInputs.forEach(function (inp) {
+        inp.addEventListener('input', refreshModifiedState);
+        inp.addEventListener('change', refreshModifiedState);
+    });
+
+    form.addEventListener('submit', function () {
+        try {
+            sessionStorage.setItem(SCROLL_KEY, String(window.scrollY || window.pageYOffset || 0));
+        } catch (e) {}
+    });
+
+    refreshModifiedState();
+})();
+</script>
 {% endblock %}
